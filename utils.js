@@ -4,7 +4,18 @@ const clamp = (v, a = 0, b = 1) => v < a ? a : v > b ? b : v;
 const lerp = (a, b, k) => a + (b - a) * k;
 const mix = (c1, c2, k) => [lerp(c1[0], c2[0], k), lerp(c1[1], c2[1], k), lerp(c1[2], c2[2], k)];
 const scale = (c, k) => [c[0] * k, c[1] * k, c[2] * k];
-const sleep = ms => new Promise(r => setTimeout(r, ms));
+/* Browsers slow page timers to about one per second when the window is hidden, which froze the lights.
+   Timers inside a Worker are not slowed, so the show loop and all Bluetooth pacing run from there. */
+const CLOCK = (() => {
+  try {
+    const src = "const t={};onmessage=e=>{const[k,i,m]=e.data;if(k==='s')setTimeout(()=>postMessage(i),m);else t[i]=setInterval(()=>postMessage(i),m)}";
+    const w = new Worker(URL.createObjectURL(new Blob([src], { type: "text/javascript" }))), cb = new Map(); let id = 1, dead = false;
+    w.onmessage = e => { const c = cb.get(e.data); if (!c) return; if (!c.every) cb.delete(e.data); c.fn(); };
+    w.onerror = () => { dead = true; for (const c of cb.values()) c.every ? setInterval(c.fn, c.every) : c.fn(); cb.clear(); };
+    return { after(ms, fn) { if (dead) return setTimeout(fn, ms); cb.set(++id, { fn }); w.postMessage(["s", id, ms]); }, every(ms, fn) { if (dead) return setInterval(fn, ms); cb.set(++id, { fn, every: ms }); w.postMessage(["i", id, ms]); } };
+  } catch { return { after: (ms, fn) => setTimeout(fn, ms), every: (ms, fn) => setInterval(fn, ms) }; }
+})();
+const sleep = ms => new Promise(r => CLOCK.after(Math.max(0, ms), r));
 const save = (k, v) => localStorage.setItem("hx818." + k, JSON.stringify(v));
 const load = (k, d) => { try { const v = localStorage.getItem("hx818." + k); return v == null ? d : JSON.parse(v); } catch { return d; } };
 function hsv(h, s, v) { h = ((h % 360) + 360) % 360 / 60; const i = Math.floor(h) % 6, f = h - Math.floor(h), p = v * (1 - s), q = v * (1 - s * f), t = v * (1 - s * (1 - f));

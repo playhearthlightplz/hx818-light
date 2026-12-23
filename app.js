@@ -4,8 +4,9 @@
    Sections: lights · targets & output · home · scenes · effects · lights tab · audio engine ·
              screen sync · library & player · timers · settings · init */
 
-const APP_VERSION = "21";
-function log(m) { const el = $("log"); el.textContent = new Date().toLocaleTimeString() + "  " + m + "\n" + el.textContent.slice(0, 8000); }
+const APP_VERSION = "22";
+const LOG = []; function log(m) { LOG.unshift(new Date().toLocaleTimeString() + "  " + m); if (LOG.length > 200) LOG.length = 200; LOG.dirty = true; }
+setInterval(() => { if (LOG.dirty && $("page-settings").classList.contains("on")) { LOG.dirty = false; $("log").textContent = LOG.join("\n"); } }, 500);
 let toastT; function toast(m) { const t = $("toast"); t.textContent = m; t.classList.add("show"); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove("show"), 2400); }
 
 // ───────────────────────── lights ─────────────────────────
@@ -29,14 +30,16 @@ class Light {
   get P() { return PROTOCOLS[this.cfg.proto] || PROTOCOLS.melk; }
   get connected() { return !!(this.ch && this.device.gatt && this.device.gatt.connected); }
   useNoResp() { const m = this.cfg.writeMode; if (m === "noresp") return true; if (m === "resp") return false; return !!(this.ch && this.ch.properties.writeWithoutResponse); }
-  async raw(bytes) {
-    const data = new Uint8Array(bytes);
+  async tx(bytes, confirmed) {
+    const data = this.P.encode ? await this.P.encode(bytes, this) : new Uint8Array(bytes);
+    if (confirmed) return this.ch.writeValueWithResponse(data);
     if (this.useNoResp() && this.ch.writeValueWithoutResponse) await this.ch.writeValueWithoutResponse(data);
     else if (this.ch.writeValueWithResponse) await this.ch.writeValueWithResponse(data);
     else await this.ch.writeValue(data);
   }
+  raw(bytes) { return this.tx(bytes, false); }
   // f is one frame, or a list of frames and pauses (numbers = milliseconds to wait)
-  send(f) { if (!f) return Promise.resolve(); this.color = null; /* a stale color must not override this command */ if (f.some(x => Array.isArray(x))) f.forEach(x => this.cmds.push(x)); else this.cmds.push(f); this.lastColor = ""; return this.pump(); }
+  send(f) { this.held = null; if (!f) return Promise.resolve(); this.color = null; /* a stale color must not override this command */ if (f.some(x => Array.isArray(x))) f.forEach(x => this.cmds.push(x)); else this.cmds.push(f); this.lastColor = ""; return this.pump(); }
   async seq(f) { for (const x of (f.some(y => Array.isArray(y)) ? f : [f])) { if (typeof x === "number") await sleep(x); else await this.raw(x).catch(() => { }); } }
   sendColor(c) { this.color = c; this.pump(); }
   sendBright(v) { if (!this.P.bright) return; this.briQ = Math.round(clamp(v, 1, 100)); this.pump(); }
@@ -49,7 +52,7 @@ class Light {
         if (this.cmds.length) {
           const b = this.cmds.shift();
           if (typeof b === "number") { await sleep(b); continue; }
-          try { await this.raw(b); log(this.cfg.name + " → " + b.map(x => x.toString(16).padStart(2, "0")).join(" ")); }
+          try { await this.raw(b); if (b[0] !== 0xaa) log(this.cfg.name + " → " + b.slice(0, 24).map(x => x.toString(16).padStart(2, "0")).join(" ")); }
           catch (e) { log(this.cfg.name + " write failed: " + e.message); await sleep(30); }
           await sleep(this.cfg.proto === "ks14" ? 50 : 5); // KS14 needs a short gap between frames
           continue;
@@ -58,7 +61,7 @@ class Light {
           const v = this.briQ; this.briQ = null; if (v === this.lastBri) continue;
           const gapB = (this.streamConfirmed() ? 0 : 1000 / 12) - (performance.now() - this.lastT); if (gapB > 0) await sleep(gapB);
           this.lastT = performance.now();
-          try { const d = new Uint8Array(this.P.bright(v, this)); if (this.streamConfirmed()) await this.ch.writeValueWithResponse(d); else await this.raw(d); this.lastBri = v; } catch { await sleep(30); }
+          try { await this.tx(this.P.bright(v, this), this.streamConfirmed()); this.lastBri = v; } catch { await sleep(30); }
           continue;
         }
         // Color stream. "Write without response" returns before the color is really sent, so the computer's
@@ -71,8 +74,7 @@ class Light {
         const k = c.join(","); if (k === this.lastColor) continue;
         const t0 = performance.now(); this.lastT = t0; this.lastRaw = c;
         try {
-          const data = new Uint8Array(this.P.rgb(c[0], c[1], c[2], this));
-          if (confirmed) await this.ch.writeValueWithResponse(data); else await this.raw(data);
+          await this.tx(c.length > 3 && this.P.pixels ? this.P.pixels(c, this) : this.P.rgb(c[0], c[1], c[2], this), confirmed);
           const lat = performance.now() - t0; this.lat = this.lat ? lerp(this.lat, confirmed ? lat : Math.max(lat, 70), .15) : (confirmed ? lat : 70);
           this.lastColor = k; this.respFails = 0;
         } catch (e) {
@@ -94,13 +96,18 @@ class Light {
     if (!found.length) { this.status = "No writable channel"; renderLights(); throw new Error("no writable channel"); }
     this.writables = found;
     this.ch = found.find(c => c.uuid === this.cfg.char) || PREFERRED_CHARS.map(p => found.find(c => c.uuid.startsWith(p))).find(Boolean) || found[0];
-    if (!this.cfg.proto) this.cfg.proto = guessProto(this.device.name, this.ch.uuid);
-    this.persist();
+    if (!this.cfg.proto || !PROTOCOLS[this.cfg.proto]) { this.cfg.proto = guessProto(this.device.name, this.ch.uuid, this.ch.service.uuid); this.unsure = !KNOWN_NAME.test(this.device.name || ""); }
+    if (this.device.leds) this.cfg.name = this.cfg.name || this.device.name;
+    this.persist(); this.lat = 0; this.noConfirm = false; this.respFails = 0; this.lastBri = null;
     if (this.P.init) await this.send(this.P.init());
+    this.keepAlive();
     this.status = "Connected"; renderAll();
   }
+  // some lights (Govee) hang up unless they hear from the app every couple of seconds
+  keepAlive() { const k = this.P.keep, run = this.kaRun = {}; if (!k) return;
+    const beat = () => { if (this.kaRun !== run || !this.connected) return; this.cmds.push(k[1]()); this.pump(); CLOCK.after(k[0], beat); }; CLOCK.after(k[0], beat); }
   async onDisconnect() {
-    this.ch = null; this.status = "Disconnected"; renderAll();
+    this.ch = null; this.kaRun = null; this.status = "Disconnected"; renderAll();
     if (this.manualOff || !$("autoRe").checked) { this.manualOff = false; return; }
     this.status = "Reconnecting…"; renderLights();
     for (let i = 0; i < 6; i++) { try { await sleep(800 * (i + 1)); await this.open(); toast(this.cfg.name + " reconnected"); return; } catch { } }
@@ -121,7 +128,7 @@ async function addLight() {
     let l = lights.find(x => x.id === dev.id);
     if (!l) { l = new Light(dev); lights.push(l); }
     await l.open();
-    toast("Connected " + l.cfg.name);
+    if (l.unsure) { showTab("lights"); toast("New kind of light! If it doesn't react, open its Setup and tap “Find the right settings”"); } else toast("Connected " + l.cfg.name);
   } catch (e) { if (e.name !== "NotFoundError") toast("Couldn't connect: " + e.message); renderAll(); }
 }
 async function autoReconnect() {
@@ -140,6 +147,7 @@ async function autoReconnect() {
 let target = load("target", "all"), groupMode = load("groupMode", "spread");
 const T = () => lights.filter(l => l.connected && !l.busy && (target === "all" ? l.cfg.inGroup : l.id === target));
 const state = { bright: 100, h: 300, s: 1, manual: hex2rgb(load("color", "#ff4fd8")) };
+let masterK = load("master", 100) / 100; // master dimmer
 let driver = null, lastBase = null, liveColor = state.manual.slice(), liveDirty = true;
 
 // Smooth transitions: when the color, scene or effect changes, each light glides from what it shows now
@@ -152,7 +160,7 @@ function outLight(l, c) {
   rawOut(l, c);
 }
 function rawOut(l, c) {
-  const k = l.P.hwBright ? 1 : l.cfg.bright / 100;
+  const k = (l.P.hwBright ? 1 : l.cfg.bright / 100) * masterK;
   let o = [c[0] * l.cfg.cal[0] / 100 * k, c[1] * l.cfg.cal[1] / 100 * k, c[2] * l.cfg.cal[2] / 100 * k];
   // Color accuracy: screens use gamma-encoded colors, LEDs are linear. Correct the color *mix* with gamma
   // but keep the overall brightness, so e.g. orange stops looking yellow and pink stops looking white.
@@ -161,7 +169,40 @@ function rawOut(l, c) {
   // color order is fixed in the app (some controllers ignore the hardware "pin order" command)
   if (l.cfg.order && l.cfg.order !== "1,2,3") { const p = l.cfg.order.split(",").map(n => n - 1); o = p.map(i => o[i]); }
   o = o.map(x => Math.round(clamp(x, 0, 255)));
-  l.shown = c.map(x => clamp(x, 0, 255)); l.sendColor(o);
+  l.shown = c.map(x => clamp(x, 0, 255));
+  if (l.P.pixels && l.cfg.pix !== "off") o = pixelRipple(l, o);
+  const wait = driver ? LEAD.hold + Math.max(0, LEAD.lag - lagOf(l)) : 0; // this light answers faster than the slowest one: wait for it
+  if (wait > 12) { (l.held ||= []).push([performance.now() + wait, o]); if (l.held.length > 40) l.held.shift(); } else { l.held = null; l.sendColor(o); }
+}
+function flushHeld(now) { for (const l of lights) if (l.held && l.held.length) { let o = null; while (l.held.length && l.held[0][0] <= now) o = l.held.shift()[1]; if (o) l.sendColor(o); } }
+// Lights whose LEDs are separate: each new color enters at one point and travels along the strip.
+const ZONES = 24;
+function pixelRipple(l, o) {
+  const now = performance.now(), h = l.hist ||= []; h.unshift([now, o]); while (h.length > 2 && now - h[h.length - 2][0] > 1600) h.pop();
+  if (!driver) { l.hist = [[now, o]]; return o; }
+  const mode = l.cfg.pix || "center", step = mode === "center" ? 60 : 32, out = []; let j = 0;
+  const line = []; for (let i = 0; i < ZONES; i++) { while (j < h.length - 1 && now - h[j][0] < i * step) j++; const fade = 1 - .45 * i / ZONES; line.push(h[j][1].map(x => Math.round(x * fade))); }
+  for (let i = 0; i < ZONES; i++) out.push(...line[mode === "center" ? Math.abs(Math.round((i - (ZONES - 1) / 2) * 2 / 2)) : mode === "left" ? ZONES - 1 - i : i]);
+  return out;
+}
+// ── Timing model ──
+// lag: how long the slowest light takes · out: how long the sound takes to leave the speakers (Bluetooth speakers: a lot)
+// Mapped songs fire each beat early or late by "lead", so light and sound meet. Live listening can't look ahead, so the
+// song itself is held back a little ("delay"), or the lights are ("hold") when the speakers are the slow part.
+const LEAD = { ms: 0, lag: 45, hold: 0, out: 0 }, DETECT = 60;
+const lagOf = l => (l.lat || 50) * .6 + 15;
+const nudge = () => +$("nudge").value;
+const songNow = () => audio.currentTime + LEAD.ms / 1000;
+function updateLead() {
+  const ls = T(); LEAD.lag = ls.length ? Math.max(...ls.map(lagOf)) : 45;
+  LEAD.out = A.ctx ? (A.ctx.outputLatency || A.ctx.baseLatency || 0) * 1000 : 0;
+  if (A.src === "music" && $("autoDelay").checked && A.delay) {
+    const want = Math.round(clamp(LEAD.lag + DETECT - LEAD.out + nudge(), 0, 400) / 10) * 10;
+    if (Math.abs(want - +$("delay").value) >= 10) { $("delay").value = want; $("delayVal").textContent = want + " ms (auto)"; A.delay.delayTime.setTargetAtTime(want / 1000, A.ctx.currentTime, .5); }
+  }
+  const delay = A.delay ? A.delay.delayTime.value * 1000 : 0;
+  LEAD.hold = A.src === "music" && driver && driver.id === "sync" ? clamp(LEAD.out - LEAD.lag - DETECT, 0, 400) : 0;
+  LEAD.ms = LEAD.lag + LEAD.hold - delay - LEAD.out + nudge();
 }
 function outAll(c) { lastBase = c; T().forEach(l => outLight(l, c)); liveColor = c; liveDirty = true; }
 // color for light i of n when several lights play together
@@ -169,6 +210,7 @@ function groupColor(base, i, n, t) {
   if (n < 2 || target !== "all") return base;
   if (driver.flow) return driver.fn(t - i * driver.flow, 0);
   if (driver.same) return base;
+  if (driver.id === "sync" && typeof EXT !== "undefined" && EXT[style] && EXT[style].per && groupMode !== "mirror") return EXT[style].per(i, n) || base;
   if (driver.id === "sync" && style === "split") return syncPerLight(i, n) || base;
   if (driver.id === "sync" && style === "smart" && groupMode !== "mirror") return smartPerLight(i, n) || base;
   if (groupMode === "mirror") return base;
@@ -222,14 +264,43 @@ let lastTick = performance.now();
 function tick() {
   const now = performance.now(), dt = Math.min(.2, (now - lastTick) / 1000); lastTick = now;
   if (A.active) analyze(now);
-  if (!driver) { for (const l of lights) if (l.fade && l.fadeTarget) outLight(l, l.fadeTarget); return; }
-  const t = now / 1000 - driver.start, tl = T().filter(l => !(driver.skip && driver.skip.has(l.id))), base = driver.fn(t, dt);
+  flushHeld(now);
+  const pad = typeof PAD !== "undefined" && PAD.frame(now, dt);
+  if (!driver) { if (pad) { const c = pad(lastBase || state.manual, 0); T().forEach((l, i) => rawOut(l, pad(lastBase || state.manual, i))); liveColor = c; liveDirty = true; return; }
+    for (const l of lights) if (l.fade && l.fadeTarget) outLight(l, l.fadeTarget); return; }
+  const t = now / 1000 - driver.start, base = driver.fn(t, dt);
   if (base == null || !driver) return;
-  lastBase = base;
-  tl.forEach((l, i) => outLight(l, groupColor(base, i, tl.length, t)));
+  lastBase = base; if (pad) M.struck = true; // hand the wall light back to its moving mode afterwards
+  const all = T(), tl = pad ? all : all.filter(l => !(driver.skip && driver.skip.has(l.id))), inSync = driver.id === "sync";
+  all.forEach((l, i) => { if (!tl.includes(l)) return;
+    let c = inSync && l.cfg.role && l.cfg.role !== "auto" ? roleColor(l, base, now) : groupColor(base, i, all.length, t);
+    if (pad) c = pad(c, i); if (safeOn()) c = safeColor(l, c, now);
+    outLight(l, c); });
   liveColor = tl.length ? tl[0].shown : base; liveDirty = true;
 }
-setInterval(tick, 30);
+CLOCK.every(30, tick); CLOCK.every(1000, updateLead);
+// ── flash limiter ──
+const safeOn = () => $("safe").checked;
+// Never more than 3 bright flashes a second: after a dip, the next rise has to wait its turn.
+function safeLevel(st, v, now) {
+  st.v ??= v; if (v < st.peak - .1) st.fell = true;
+  if (v > st.v && st.fell) { if (now - (st.rise || -999) < 340) return st.v; st.rise = now; st.fell = false; st.peak = v; }
+  st.peak = st.fell ? st.peak : Math.max(st.peak || 0, v); st.v = v; return v;
+}
+function safeColor(l, c, now) { const m = Math.max(c[0], c[1], c[2]) / 255; if (m <= 0) { safeLevel(l.safe ||= {}, 0, now); return c; } const v = safeLevel(l.safe ||= {}, m, now); return scale(c, v / m); }
+// ── what each light listens to during music ──
+const ROLES = { auto: "Follow the show", kick: "Kick drum", snare: "Snare / claps", hats: "Hi-hats", bass: "Bass line", vocals: "Vocals / melody", calm: "Calm background" };
+const RE = { kick: 0, snare: 0, hats: 0, t: 0 };
+function roleColor(l, base, now) {
+  if (now - RE.t > 15) { RE.t = now; RE.kick *= .8; RE.snare *= .78; RE.hats *= .6; if (S.map ? S.beat : S.kick.hit) RE.kick = 1; if (S.snare.hit) { RE.snare = 1; RE.i = (RE.i || 0) + 1; } if (S.hat.hit) RE.hats = 1; }
+  const pal = curPal(), i = lights.indexOf(l), own = pal[(i + (RE.i || 0)) % pal.length], k = $("maxB").value / 100;
+  if (A.src === "music" && audio.paused || S.toDrop > 0 && S.toDrop < 60 / S.bpm * .9) return [0, 0, 0];
+  switch (l.cfg.role) {
+    case "kick": return scale(own, k * (.04 + .96 * RE.kick)); case "snare": return scale(own, k * (.04 + .96 * RE.snare)); case "hats": return scale(mix(own, [255, 255, 255], .4), k * (.03 + .9 * RE.hats));
+    case "bass": return scale(own, k * (.05 + .95 * Math.pow(S.n.bass, 1.3))); case "vocals": return scale(own, k * (.06 + .94 * S.n.mid));
+    case "calm": return scale(cyc(pal, now / 6000 + i * .5), k * (.3 + .25 * S.smoothLoud)); }
+  return base;
+}
 
 function paintLive() {
   if (liveDirty) {
@@ -495,7 +566,7 @@ function planFx(e, tl) { // which built-in each light will run (or null = app dr
   return plan;
 }
 // categories as in the Magic Lantern app; "Other lights" = modes only Keepsmile / other models have
-const FX_CATS = ["All", "Basic", "Curtain", "Transition", "Water", "Flow", "Tail", "Running", "Running back", "Other lights"];
+const FX_CATS = ["All", "Basic", "Curtain", "Transition", "Water", "Flow", "Tail", "Running", "Running back", "Numbered", "Other lights"];
 let fxCat = load("fxCat", "All");
 function renderFxCats() {
   const w = $("fxCats"); if (w.childElementCount) { w.querySelectorAll(".chip").forEach(b => b.classList.toggle("on", b.textContent.startsWith(fxCat + " ") || b.textContent === fxCat)); return; }
@@ -508,7 +579,7 @@ function renderFx() {
   const tl = T().length ? T() : lights.filter(l => l.connected);
   const exact = e => tl.filter(l => e.native[l.cfg.proto] != null).length;
   renderFxCats();
-  const list = SHARED_FX.filter(e => e.name.toLowerCase().includes(q) && (fxCat === "All" || e.cat === fxCat)).sort((a, b) => exact(b) - exact(a));
+  const list = SHARED_FX.filter(e => e.name.toLowerCase().includes(q) && (fxCat === "All" || e.cat === fxCat) && (e.cat !== "Numbered" || exact(e))).sort((a, b) => exact(b) - exact(a));
   $("fxCount").textContent = list.length + " of " + SHARED_FX.length + " modes";
   list.forEach(e => {
     let tag = "";
@@ -566,7 +637,9 @@ function renderLights() {
       <div class="row"><button data-a="ctest" class="grow" ${l.connected ? "" : "disabled"}>🎨 Color test</button><button data-a="white" class="grow" ${l.connected ? "" : "disabled"}>⚪ Show white</button></div>
       <button data-a="fixc" style="margin-top:8px;width:100%" ${l.connected ? "" : "disabled"}>🎯 Wrong colors? Fix them (2 quick questions)</button>
       ${l.P.micMode ? `<label class="switch">Use the light's own microphone (works without the app) <input type="checkbox" data-a="mic" ${l.micOn ? "checked" : ""}></label>` : ""}
-      <details style="margin-top:6px"><summary class="muted">Setup &amp; fine-tuning</summary>
+      <label style="display:block;margin-top:8px">During music, this light follows</label><select data-a="role">${Object.entries(ROLES).map(([k, n]) => `<option value="${k}" ${k === (l.cfg.role || "auto") ? "selected" : ""}>${n}</option>`).join("")}</select>
+      ${l.P.pixels ? `<label style="display:block;margin-top:8px">Colors travel along the LEDs</label><select data-a="pix">${[["center", "Out from the middle"], ["right", "Left to right"], ["left", "Right to left"], ["off", "Off (whole strip together)"]].map(([k, n]) => `<option value="${k}" ${k === (l.cfg.pix || "center") ? "selected" : ""}>${n}</option>`).join("")}</select>` : ""}
+      <details style="margin-top:6px" ${l.unsure ? "open" : ""}><summary class="muted">Setup &amp; fine-tuning</summary>
         <div class="col" style="margin-top:10px">
           <label>Light model / protocol</label><select data-a="proto">${Object.entries(PROTOCOLS).map(([k, p]) => `<option value="${k}" ${k === l.cfg.proto ? "selected" : ""}>${esc(p.name)}</option>`).join("")}</select>
           <label>Bluetooth channel</label><select data-a="char">${l.writables.map(ch => `<option value="${ch.uuid}" ${l.ch && ch.uuid === l.ch.uuid ? "selected" : ""}>${ch.uuid.slice(4, 8).toUpperCase()} (service ${ch.service.uuid.slice(4, 8).toUpperCase()})</option>`).join("") || "<option>Connect first</option>"}</select>
@@ -585,11 +658,13 @@ function renderLights() {
     on("conn", "onclick", async () => { if (l.connected) { l.manualOff = true; l.device.gatt.disconnect(); } else { try { await l.open(); } catch (e) { toast("Couldn't connect: " + e.message); } } });
     on("id", "onclick", () => l.identify());
     on("onoff", "onclick", () => { l.on = !l.on; l.send(l.on ? l.P.on() : l.P.off()); renderLights(); liveDirty = true; });
+    on("role", "onchange", e => { l.cfg.role = e.target.value; l.persist(); M.struck = true; });
+    on("pix", "onchange", e => { l.cfg.pix = e.target.value; l.persist(); });
     on("group", "onchange", e => { l.cfg.inGroup = e.target.checked; l.persist(); renderTargets(); });
     on("bright", "oninput", e => { l.cfg.bright = +e.target.value; e.target.previousElementSibling.lastElementChild.textContent = l.cfg.bright + "%"; if (l.P.bright) sendBright(l, l.cfg.bright); else outLight(l, lastBase || state.manual); });
     on("bright", "onchange", () => l.persist());
     on("mic", "onchange", e => { l.micOn = e.target.checked; if (l.micOn) { stopDriver(); l.send(l.P.micMode(true)); toast(l.cfg.name + " is listening with its own mic"); } else { const f = l.P.micMode(false); if (f) l.send(f); outLight(l, state.manual); } });
-    on("proto", "onchange", e => { l.cfg.proto = e.target.value; l.persist(); if (l.P.init) l.send(l.P.init()); renderAll(); });
+    on("proto", "onchange", e => { l.cfg.proto = e.target.value; l.persist(); if (l.P.init) l.send(l.P.init()); l.keepAlive(); renderAll(); });
     on("char", "onchange", e => { const ch = l.writables.find(x => x.uuid === e.target.value); if (ch) { l.ch = ch; l.cfg.char = ch.uuid; l.persist(); } });
     on("wm", "onchange", e => { l.cfg.writeMode = e.target.value; l.persist(); });
     on("order", "onchange", e => { l.cfg.order = e.target.value; l.persist(); l.lastColor = ""; outLight(l, lastBase || state.manual); });
@@ -612,16 +687,13 @@ function renderLights() {
     on("forget", "onclick", () => { if (!confirm("Forget " + l.cfg.name + "?")) return; l.manualOff = true; try { l.device.gatt.disconnect(); } catch { } if (l.device.forget) l.device.forget().catch(() => { });
       delete lightCfgs[l.id]; save("lights", lightCfgs); lights.splice(lights.indexOf(l), 1); renderAll(); });
     // per-light "find the right settings" test
-    let wz = null; const wbox = c.querySelector("[data-wiz]"), wt = c.querySelector("[data-wt]");
+    let wz = null, wz0 = null; const wbox = c.querySelector("[data-wiz]"), wt = c.querySelector("[data-wt]");
     const wTry = async () => { const { ch, p, m } = wz.list[wz.i]; l.ch = ch; l.cfg.proto = p; l.cfg.writeMode = m;
       wt.innerHTML = `Test ${wz.i + 1} of ${wz.list.length}: <b>did ${esc(l.cfg.name)} turn red?</b>`;
       l.busy = true; if (PROTOCOLS[p].init) await l.seq(PROTOCOLS[p].init()); await l.seq(PROTOCOLS[p].on()); await sleep(200); await l.seq(PROTOCOLS[p].rgb(255, 0, 0, l)); };
-    on("wiz", "onclick", () => { stopDriver(); const list = [], guess = guessProto(l.device.name, l.ch && l.ch.uuid);
-      for (const ch of l.writables) for (const p of Object.keys(PROTOCOLS)) for (const m of ["noresp", "resp"]) { if (m === "noresp" && !ch.properties.writeWithoutResponse) continue; if (m === "resp" && !ch.properties.write) continue; list.push({ ch, p, m }); }
-      list.sort((a, b) => (b.p === guess) - (a.p === guess));
-      wz = { list, i: 0 }; wbox.hidden = false; wTry(); });
+    on("wiz", "onclick", () => { stopDriver(); wz0 = { ch: l.ch, p: l.cfg.proto, m: l.cfg.writeMode }; wz = { list: testOrder(l), i: 0 }; wbox.hidden = false; wTry(); });
     on("wy", "onclick", () => { const { ch } = wz.list[wz.i]; l.cfg.char = ch.uuid; l.busy = false; l.persist(); wbox.hidden = true; toast("Found it! Saved for " + l.cfg.name); renderAll(); });
-    on("wn", "onclick", () => { wz.i++; if (wz.i >= wz.list.length) { wt.textContent = "None worked — send Claude the channel line below and the log (Settings tab)."; l.busy = false; return; } wTry(); });
+    on("wn", "onclick", () => { wz.i++; if (wz.i >= wz.list.length) { wt.textContent = "None worked, so your old settings are back. You can teach Lumen this light with the “Teach a new light” card below."; l.ch = wz0.ch; l.cfg.proto = wz0.p; l.cfg.writeMode = wz0.m; l.busy = false; return; } wTry(); });
     w.appendChild(c);
   });
 }
@@ -689,7 +761,7 @@ const FEEL_MOOD = { Hype: ["Euphoric", "Happy", "Dreamy"], Chill: ["Dreamy", "Ch
 function applySongMap(now) {
   const m = SONG.map; S.map = null; S.toDrop = 0;
   if (!m || A.src !== "music" || audio.paused || !queue[cur] || songKey(queue[cur]) !== m.key) return;
-  S.map = m; const tt = audio.currentTime;
+  S.map = m; const tt = songNow();
   if (tt < SONG.lastT - .3 || tt > SONG.lastT + 1.5) { SONG.bi = mapBeatIndex(m, tt); SONG.dropDone = new Set(m.drops.filter(d => d < tt)); } // seeked
   SONG.lastT = tt;
   // beats come from the map: exact, steady, never drifting
@@ -698,7 +770,7 @@ function applySongMap(now) {
   S.beat = beatNow || S.forceBeat; S.forceBeat = false;
   // learning: compare the kicks we actually hear with where the map put the beats
   if (S.kick.hit && m.learn) {
-    const heard = tt; // raw; the listener's own delay is learned separately (see saveSongMemory)
+    const heard = audio.currentTime; // raw; the listener's own delay is learned separately (see saveSongMemory)
     let j = mapBeatIndex(m, heard); if (j > 0 && (j >= m.beats.length || Math.abs(m.beats[j - 1] - heard) < Math.abs(m.beats[j] - heard))) j--;
     const off = heard - m.beats[j];
     if (Math.abs(off) < 60 / m.bpm / 3) { m.learn.offs.push(off * 1000); m.learn.hits++; (m.kickSeen ||= [])[j] = (m.kickSeen[j] || 0) + 1; }
@@ -769,7 +841,7 @@ function syncCheck(m) {
   if (Math.abs(want - have) >= 15) { // this song's script is early/late: shift it now, a bit at a time
     m.beats = m.beats.map(t => t + step / 1000); m.drops = m.drops.map(t => t + step / 1000);
     m.sections.forEach(s => { s.start += step / 1000; s.end += step / 1000; });
-    L.appliedMs = have + step; SONG.bi = mapBeatIndex(m, audio.currentTime);
+    L.appliedMs = have + step; SONG.bi = mapBeatIndex(m, songNow());
     SYNC.status = `script was ${want < 0 ? "late" : "early"} by ${Math.abs(Math.round(want))} ms → fixing`;
   } else SYNC.status = "in sync ✓";
 }
@@ -937,7 +1009,8 @@ function syncFrame(t, dt) {
   let col, level;
   const nextColor = force => { R.beatN++; if (force || R.beatN % m.every === 0) { R.idx = (R.idx + 1 + (Math.random() < .3 ? 1 : 0)) % pal.length; R.target = pal[R.idx]; } };
   const decay = d => Math.min(.97, d + smooth * .08);
-  switch (style) {
+  const ext = typeof EXT !== "undefined" && EXT[style];
+  if (ext) [col, level] = ext.fn({ t, dt, now, beat, pal, floor, smooth, nb }); else switch (style) {
     case "scripted": { // the song's pre-made show: same every time, from the map (falls back to Smart without one)
       const r = scriptedFrame(t, now, beat, pal, floor); if (!r) { style = "smart"; const back = syncFrame(t, dt); style = "scripted"; return back; }
       [col, level] = r; break;
@@ -1034,6 +1107,8 @@ function syncFrame(t, dt) {
   if (R.black && !scriptedOn) level = 0;
   if (A.src === "music") level *= clamp((S.eShort - .01) * 40); // silence = lights off (song endings, pauses)
   if (!A.active || (A.src === "music" && audio.paused)) level = floor * .6;
+  // "Show energy": below the middle calms the swings, above it exaggerates them
+  const en = $("energy").value / 50; R.lp = lerp(R.lp ?? level, level, .06); if (level > .001) level = en <= 1 ? lerp(R.lp, level, .2 + .8 * en) : R.lp + (level - R.lp) * en;
   R.outK = clamp(level) * maxB; R.flashMix = R.flash > .02 ? R.flash : 0;
   motionTick(now);
   return scale(col, R.outK);
@@ -1042,7 +1117,7 @@ function syncFrame(t, dt) {
 const SC = { idx: 0, env: 0, col: [0, 0, 0], zap: 0, lastBi: -1 };
 function scriptedFrame(t, now, beat, pal, floor) {
   const m = S.map, cue = m && S.cue; if (!m || !m.cues || !cue) return null;
-  const bi = SONG.bi - 1, cols = cue.colors || pal, str = m.strength[bi] || 1, inBar = S.barBeat || 0;
+  const bi = SONG.bi - 1, cols = $("palette").value === "auto" ? cue.colors || pal : pal, str = m.strength[bi] || 1, inBar = S.barBeat || 0;
   const newBeat = bi !== SC.lastBi && beat; if (newBeat) SC.lastBi = bi;
   let col, level;
   switch (cue.kind) {
@@ -1096,7 +1171,7 @@ function reverseOf(name) {
   return null;
 }
 const M = { mode: null, sec: null, sinceBeat: 0, speed: 0, struck: false, lastBar: -1 };
-function motionLights() { return $("wallMotion").checked ? T().filter(l => l.P.fx === FX_MELK) : []; }
+function motionLights() { return $("wallMotion").checked ? T().filter(l => l.P.fx === FX_MELK && (!l.cfg.role || l.cfg.role === "auto")) : []; }
 function motionTick(now) {
   const ls = motionLights();
   if (!driver) return;
@@ -1159,7 +1234,7 @@ function wallBeats(ls, now) {
   const part = cue ? cue.part : "Groove", soft = /Breakdown|Intro|Outro/.test(part);
   const base = soft ? 45 : part === "Build-up" ? 25 + 35 * (cue.prog || 0) : part === "Drop!" ? 22 : 30; // lower base = punchier pulses
   const maxB = $("maxB").value / 100, pre = S.toDrop > 0 && S.toDrop < 60 / S.bpm * .9;
-  const v = pre ? 1 : Math.round((base + (100 - base) * Math.pow(WB.env, .8)) * maxB);
+  let v = pre ? 1 : Math.round((base + (100 - base) * Math.pow(WB.env, .8)) * maxB * masterK); if (safeOn()) v = Math.round(safeLevel(WB.safe ||= {}, v / 100, now) * 100);
   if (Math.abs(v - (WB.lastV ?? -9)) >= 3 || v === 1 || v >= 95) { WB.lastV = v; ls.forEach(l => l.sendBright(v)); } // skip changes too small to see
 }
 // Smart, several lights: each light flows a few steps apart (different colors at once); events fade one out
@@ -1221,12 +1296,7 @@ Object.keys(PRESETS).forEach(n => { const b = document.createElement("button"); 
 // Auto sync delay: hold the song back by exactly as long as the slowest light takes to show a color,
 // so light and sound land together. Re-measured every second, eased so it never jumps.
 $("autoDelay").checked = load("autoDelay", true); $("autoDelay").onchange = e => save("autoDelay", e.target.checked);
-setInterval(() => {
-  if (!$("autoDelay").checked || !A.delay) return;
-  const lats = T().map(l => l.lat || 0).filter(Boolean); if (!lats.length) return;
-  const want = Math.round(clamp(Math.max(...lats) + 30, 30, 400) / 10) * 10;
-  if (Math.abs(want - +$("delay").value) >= 10) { $("delay").value = want; $("delayVal").textContent = want + " ms (auto)"; A.delay.delayTime.setTargetAtTime(want / 1000, A.ctx.currentTime, .5); }
-}, 1000);
+// (measured and applied in updateLead)
 $("palette").value = load("palette", "auto"); $("palette").onchange = e => save("palette", e.target.value);
 $("drops").checked = load("drops", true); $("drops").onchange = e => save("drops", e.target.checked);
 $("strobe").checked = load("strobeOn", false); $("strobe").onchange = e => save("strobeOn", e.target.checked);
@@ -1268,6 +1338,7 @@ function drawViz() {
   requestAnimationFrame(drawViz);
   if (!$("page-sync").classList.contains("on")) return;
   const w = viz.width, h = viz.height; vctx.clearRect(0, 0, w, h);
+  if (typeof STAGE !== "undefined" && STAGE.on) { STAGE.draw(vctx, w, h); drawReadouts(); return; }
   if (driver && driver.id === "screen") { drawScreenZones(w, h); return; }
   const [r, g, b] = liveColor, mx = Math.max(r, g, b, 1), vis = `rgb(${[r, g, b].map(x => Math.round(x / mx * 255))})`;
   if (!A.ctx || !A.active) { vctx.fillStyle = "rgba(255,255,255,.35)"; vctx.font = "600 34px system-ui"; vctx.textAlign = "center";
@@ -1284,6 +1355,9 @@ function drawViz() {
   vctx.shadowBlur = 0;
   if (S.beat) ring = 1;
   if (ring > .02) { vctx.strokeStyle = vis; vctx.globalAlpha = ring; vctx.lineWidth = 6; vctx.beginPath(); vctx.arc(w / 2, h / 2, 40 + (1 - ring) * 260, 0, 7); vctx.stroke(); vctx.globalAlpha = 1; ring *= .9; }
+  drawReadouts();
+}
+function drawReadouts() {
   $("mBass").style.width = S.n.bass * 100 + "%"; $("mMid").style.width = S.n.mid * 100 + "%"; $("mHigh").style.width = S.n.high * 100 + "%"; $("mEnergy").style.width = S.arousal * 100 + "%";
   $("moodName").textContent = S.mood; $("section").textContent = S.map ? S.sectionLabel : S.section; drawSongMap(); $("lock").textContent = S.conf > .2 ? Math.round(S.conf * 100) + "%" : "—";
   const nowP = performance.now(); $("dKick").classList.toggle("hit", nowP - S.kick.last < 110); $("dSnare").classList.toggle("hit", nowP - S.snare.last < 110); $("dHat").classList.toggle("hit", nowP - S.hat.last < 80); $("dGrid").classList.toggle("hit", S.gridBeat || nowP - S.lastBeat < 90); $("bpm").textContent = S.bpm ? Math.round(S.bpm) + " bpm" : S.tapBpm ? Math.round(S.tapBpm) + " bpm" : "—";
@@ -1359,11 +1433,11 @@ async function addEntries(entries) {
   for (const e of entries) {
     if (!AUDIO_RE.test(e.name)) continue;
     const key = e.path.join("/") || "Songs", folder = e.path[e.path.length - 1] || "Songs";
-    if (!byAlbum[key]) { byAlbum[key] = { key, ...parseAlbum(folder), cover: coverUrls[key] || null, tracks: [] }; albums.push(byAlbum[key]); }
+    if (!byAlbum[key]) { byAlbum[key] = { key, ...parseAlbum(folder.replace(/^\d{1,3}\s*[.)_-]\s*/, "")), num: +(folder.match(/^\d+/) || [0])[0], genre: e.path.length > 1 ? e.path[0] : e.path[0] === "Songs" || /^StreamBeats/.test(folder) ? "" : folder, cover: coverUrls[key] || coverUrls[e.path[0]] || null, tracks: [] }; albums.push(byAlbum[key]); }
     byAlbum[key].tracks.push({ name: e.name, title: parseTitle(e.name), album: byAlbum[key], get: e.get });
   }
   albums.forEach(a => a.tracks.sort((x, y) => x.name.localeCompare(y.name, undefined, { numeric: true })));
-  albums.sort((x, y) => x.name.localeCompare(y.name)); tracks = albums.flatMap(a => a.tracks);
+  albums.sort((x, y) => x.genre.localeCompare(y.genre) || x.num - y.num || x.name.localeCompare(y.name)); tracks = albums.flatMap(a => a.tracks);
   renderLibrary(); toast(`Loaded ${tracks.length} songs in ${albums.length} albums`);
 }
 async function walkDir(dir, path = [], out = []) {
@@ -1395,47 +1469,65 @@ $("fileInput").onchange = e => fromFileList(e.target.files);
 $("reconnectLib").onclick = async () => { const h = await idbGet("dir"); if (!h) return;
   try { if ((await h.requestPermission({ mode: "read" })) === "granted") { await loadDirHandle(h); $("reconnectLib").hidden = true; } } catch (e) { toast(e.message); } };
 let queueAlbum = null; // the album the queue came from, so playback can roll on into the next album
+let genre = null; // selected genre, or null for everything
+const genreTracks = () => genre == null ? tracks : tracks.filter(t => t.album.genre === genre);
+// album art made from the album's own name, for folders without a cover picture
+function madeCover(name) { let h = 7; for (const c of name) h = (h * 31 + c.charCodeAt(0)) % 9973; const a = h % 360; return `radial-gradient(circle at ${20 + h % 60}% 20%,hsl(${a + 40} 95% 62%),transparent 55%),linear-gradient(${h % 180}deg,hsl(${a} 85% 45%),hsl(${a + 110} 80% 22%))`; }
+const coverOf = a => a.cover ? `url(${a.cover})` : madeCover(a.name);
+function renderGenres() {
+  const w = $("genres"), gs = [...new Set(albums.map(a => a.genre))].filter(Boolean); w.innerHTML = ""; if (gs.length < 2) { genre = null; return; }
+  [null, ...gs].forEach(g => { const b = document.createElement("button"); b.className = "chip" + (g === genre ? " on" : ""); b.textContent = g || "All"; b.onclick = () => { genre = g; curAlbum = null; renderLibrary(); }; w.appendChild(b); });
+}
+// cheap update when a song starts, pauses or changes: no rebuilding of long lists
+function markPlaying() {
+  const now = queue[cur], playing = !audio.paused;
+  document.querySelectorAll("#albums .album").forEach(b => { const on = !!now && b._album === now.album; b.classList.toggle("playing", on); b.querySelector(".playIcon").textContent = on && playing ? "♫" : "▶"; });
+  document.querySelectorAll("#tracks .track").forEach(d => { const on = d._t === now; d.classList.toggle("now", on); d.firstChild.textContent = on && playing ? "♪" : d._n; });
+  renderQueue();
+}
 function renderLibrary() {
-  $("libCount").textContent = tracks.length ? `${tracks.length} songs · ${albums.length} albums` : "";
+  $("libCount").textContent = tracks.length ? `${tracks.length} songs · ${albums.length} albums` : ""; renderGenres();
   const aw = $("albums"); aw.innerHTML = "";
   if (!tracks.length) { renderTracks(); return; }
   const playingAlbum = queue[cur] && queue[cur].album;
-  const mk = (title, sub, cover, on, playing, click) => { const b = document.createElement("button"); b.className = "album" + (on ? " on" : "") + (playing ? " playing" : "");
-    const art = document.createElement("div"); art.className = "art"; if (cover) art.style.backgroundImage = cover; else art.textContent = "♪";
+  const mk = (title, sub, cover, on, playing, click, alb) => { const b = document.createElement("button"); b._album = alb; b.className = "album" + (on ? " on" : "") + (playing ? " playing" : "");
+    const art = document.createElement("div"); art.className = "art"; art.style.backgroundImage = cover;
     const pl = document.createElement("span"); pl.className = "playIcon"; pl.textContent = playing && !audio.paused ? "♫" : "▶"; art.appendChild(pl);
     const meta = document.createElement("div"); meta.className = "meta"; const bt = document.createElement("b"); bt.textContent = title; const sm = document.createElement("small"); sm.textContent = sub;
     meta.append(bt, sm); b.append(art, meta); b.onclick = click; b.title = "Play " + title; aw.appendChild(b); };
   // tapping an album plays the whole album (no need to pick a song)
-  mk("All songs", tracks.length + " songs", "linear-gradient(135deg,#ff4fd8,#5a20ff,#00e5ff)", curAlbum == null, false, () => { curAlbum = null; renderLibrary(); playList(tracks, null); });
-  albums.forEach(a => mk(a.name, a.tracks.length + " songs", a.cover ? `url(${a.cover})` : null, curAlbum === a, playingAlbum === a,
-    () => { curAlbum = a; renderLibrary(); playList(a.tracks, a); }));
+  mk(genre ? "All " + genre : "All songs", genreTracks().length + " songs", "linear-gradient(135deg,#ff4fd8,#5a20ff,#00e5ff)", curAlbum == null, false, () => { curAlbum = null; renderLibrary(); playList(genreTracks(), null); });
+  albums.filter(a => genre == null || a.genre === genre).forEach(a => mk(a.name, (a.genre && genre == null ? a.genre + " · " : "") + a.tracks.length + " songs", coverOf(a), curAlbum === a, playingAlbum === a,
+    () => { curAlbum = a; renderLibrary(); playList(a.tracks, a); }, a));
   renderTracks();
 }
 function renderAlbumHead() {
   const h = $("albumHead"); if (!tracks.length) { h.innerHTML = ""; return; }
   const a = curAlbum, list = visibleTracks();
-  h.innerHTML = `<div class="ahCover" style="background-image:${a && a.cover ? `url(${a.cover})` : "linear-gradient(135deg,#ff4fd8,#5a20ff,#00e5ff)"}"></div>
-    <div class="grow"><b>${esc(a ? a.name : $("search").value ? "Search results" : "All songs")}</b><small class="muted">${a && a.artist ? esc(a.artist) + " · " : ""}${list.length} songs</small></div>
+  h.innerHTML = `<div class="ahCover" style="background-image:${a ? coverOf(a) : "linear-gradient(135deg,#ff4fd8,#5a20ff,#00e5ff)"}"></div>
+    <div class="grow"><b>${esc(a ? a.name : $("search").value ? "Search results" : genre ? "All " + genre : "All songs")}</b><small class="muted">${a && a.artist ? esc(a.artist) + " · " : ""}${list.length} songs</small></div>
     <button data-h="play" class="primary">▶ Play</button><button data-h="shuf">🔀 Shuffle</button><button data-h="queue" title="Add to Up next">＋ Queue</button>`;
   h.querySelector("[data-h=play]").onclick = () => playList(list, a, 0, false);
   h.querySelector("[data-h=shuf]").onclick = () => playList(list, a, 0, true);
   h.querySelector("[data-h=queue]").onclick = () => { if (!queue.length) return playList(list, a); queue.push(...list); renderQueue(); toast(`Added ${list.length} songs to Up next`); };
 }
-function visibleTracks() { const q = $("search").value.trim().toLowerCase(); let list = curAlbum ? curAlbum.tracks : tracks;
+function visibleTracks() { const q = $("search").value.trim().toLowerCase(); let list = curAlbum ? curAlbum.tracks : genreTracks();
   if (q) list = tracks.filter(t => (t.title + " " + t.album.name).toLowerCase().includes(q)); return list; }
 function renderTracks() {
   renderAlbumHead();
-  const w = $("tracks"), list = visibleTracks(), nowT = queue[cur]; w.innerHTML = "";
-  list.forEach((t, i) => {
-    const d = document.createElement("div"); d.className = "track" + (t === nowT ? " now" : "");
+  const w = $("tracks"), list = visibleTracks(), nowT = queue[cur]; w.innerHTML = ""; let drawn = 0;
+  const more = () => { list.slice(drawn, drawn + 80).forEach((t, k) => row(t, drawn + k)); drawn += 80; };
+  w.onscroll = () => { if (drawn < list.length && w.scrollTop + w.clientHeight > w.scrollHeight - 300) more(); };
+  const row = (t, i) => {
+    const d = document.createElement("div"); d._t = t; d._n = i + 1; d.className = "track" + (t === nowT ? " now" : "");
     const n = document.createElement("span"); n.className = "n"; n.textContent = t === nowT && !audio.paused ? "♪" : i + 1;
     const ti = document.createElement("span"); ti.className = "t"; ti.textContent = t.title;
     const al = document.createElement("span"); al.className = "a"; al.textContent = t.album.name;
     const add = document.createElement("button"); add.className = "mini"; add.textContent = "＋"; add.title = "Play next";
     add.onclick = e => { e.stopPropagation(); if (!queue.length) return playList([t], t.album); queue.splice(cur + 1, 0, t); renderQueue(); toast("“" + t.title + "” plays next"); };
     d.append(n, ti, al, add); d.onclick = () => setQueue(list, i); w.appendChild(d);
-  });
-  renderQueue();
+  };
+  more(); renderQueue();
 }
 function renderQueue() {
   const w = $("upNext"); if (!w) return; w.innerHTML = "";
@@ -1466,19 +1558,20 @@ let mappingLib = false;
 $("mapLib").onclick = async () => {
   if (mappingLib) { mappingLib = false; return; }
   if (!tracks.length) return toast("Choose your music folder first");
-  mappingLib = true; $("mapLib").textContent = "■ Stop mapping"; let done = 0, skipped = 0;
-  for (const t of tracks) {
+  mappingLib = true; $("mapLib").textContent = "■ Stop mapping"; let done = 0, skipped = 0; const todo = visibleTracks().slice(), t0 = performance.now();
+  for (const t of todo) {
     if (!mappingLib) break;
     const k = songKey(t); let stored = null; try { stored = await idbGet("map:" + k); } catch { }
     if (stored && stored.depth >= 4 && stored.v === MAP_VERSION) { skipped++; done++; continue; }
-    $("libHint").textContent = `Mapping ${done + 1} of ${tracks.length}: ${t.title}…`;
+    const fresh = done - skipped, left = fresh > 2 ? (performance.now() - t0) / fresh * (todo.length - done) / 60000 : 0;
+    $("libHint").textContent = `Mapping ${done + 1} of ${todo.length}: ${t.title}…${left ? ` about ${Math.max(1, Math.round(left))} min left` : ""}`;
     try { const m = await analyzeSong(await t.get(), 4); m.key = k; await storeMap(m); } catch (e) { log("map " + t.title + ": " + e.message); }
     done++; await sleep(30); // keep the lights and music smooth while mapping
   }
-  $("libHint").textContent = `Library mapped: ${done} songs (${skipped} were already done). Every song now has its own custom show.`;
-  mappingLib = false; $("mapLib").textContent = "🧠 Map whole library";
+  $("libHint").textContent = `${mappingLib ? "Mapped" : "Stopped after"} ${done} songs (${skipped} were already done).${mappingLib ? " Each has its own show ready." : " Tap again to carry on."}`;
+  mappingLib = false; $("mapLib").textContent = "🧠 Map these songs";
 };
-$("shuffleAll").onclick = () => { if (!tracks.length) return toast("Choose your music folder first"); curAlbum = null; playList(tracks, null, 0, true); };
+$("shuffleAll").onclick = () => { if (!tracks.length) return toast("Choose your music folder first"); curAlbum = null; playList(genreTracks(), null, 0, true); };
 let playToken = 0;
 const playedFrac = () => audio.duration ? audio.currentTime / audio.duration : 0;
 addEventListener("pagehide", () => saveSongMemory(SONG.map, playedFrac()));
@@ -1498,16 +1591,16 @@ async function playIndex(i, skipped = 0) {
     if (skipped < 5 && queue.length > 1) return playIndex(cur + 1, skipped + 1); return; // don't let one bad file stop the album
   }
   $("mini").classList.add("show"); $("miniTitle").textContent = t.title; $("miniAlbum").textContent = t.album.name + (t.album.artist ? " · " + t.album.artist : "");
-  $("miniCover").style.backgroundImage = t.album.cover ? `url(${t.album.cover})` : "linear-gradient(135deg,#ff4fd8,#5a20ff)";
+  $("miniCover").style.backgroundImage = coverOf(t.album);
   $("npCover").style.backgroundImage = $("miniCover").style.backgroundImage; $("npTitle").textContent = t.title; $("npAlbum").textContent = $("miniAlbum").textContent;
-  renderLibrary();
+  markPlaying();
   if ("mediaSession" in navigator) navigator.mediaSession.metadata = new MediaMetadata({ title: t.title, artist: t.album.artist || "Lumen", album: t.album.name, artwork: t.album.cover ? [{ src: t.album.cover, sizes: "512x512" }] : [] });
 }
 function readSongMap(t) {
   SONG.map = null; SONG.script = null; SYNC.buf = []; SYNC.lastCheck = 0; $("mapInfo").textContent = "Reading the song…"; if ($("syncStatus")) $("syncStatus").textContent = "listening…";
   getSongMap(t).then(m => {
     if (queue[cur] !== t) return;
-    SONG.map = m; SONG.lastT = -9; SONG.bi = mapBeatIndex(m, audio.currentTime); SONG.dropDone = new Set();
+    SONG.map = m; SONG.lastT = songNow(); SONG.bi = mapBeatIndex(m, SONG.lastT); SONG.dropDone = new Set(m.drops.filter(d => d < SONG.lastT));
     const mem = m.mem || { plays: 0 }, th = m.themes ? ` · ${m.themes} themes` : "", fl = m.fills ? ` · ${m.fills.length / 4} fills` : "";
     $("mapInfo").textContent = `${Math.round(m.bpm)} BPM · ${m.feel} · ${m.sections.length} parts · ${m.drops.length} drop${m.drops.length === 1 ? "" : "s"}${th}${fl}${m.cues ? " · custom show: " + choreoSummary(m.cues) : ""}`;
     renderScript(m);
@@ -1519,7 +1612,7 @@ function next(auto) {
   if (repeat === "one" && auto) { audio.currentTime = 0; audio.play(); return; }
   if (cur + 1 >= queue.length) {
     if ($("contAlb").checked && queueAlbum && albums.length > 1) { // album finished: roll into the next one
-      const na = albums[(albums.indexOf(queueAlbum) + 1) % albums.length]; curAlbum = na; toast("Next album: " + na.name); return playList(na.tracks, na, 0, shuffle);
+      const na = albums[(albums.indexOf(queueAlbum) + 1) % albums.length]; curAlbum = na; if (genre && na.genre !== genre) genre = null; renderLibrary(); toast("Next album: " + na.name); return playList(na.tracks, na, 0, shuffle);
     }
     if (repeat === "off" && auto) { audio.pause(); return; }
   }
@@ -1530,8 +1623,8 @@ $("contAlb").checked = load("contAlb", true); $("contAlb").onchange = e => { sav
 $("clearQueue").onclick = () => { queue.splice(cur + 1); queueAlbum = null; renderQueue(); };
 function togglePlay() { if (!audio.src) { if (tracks.length) setQueue(visibleTracks(), 0); else toast("Choose your music folder first"); return; } ensureCtx(); audio.paused ? audio.play() : audio.pause(); }
 audio.onended = () => { saveSongMemory(SONG.map, 1); next(true); };
-audio.onplay = () => { $("playBtn").textContent = $("npPlay").textContent = "⏸"; renderLibrary(); if (A.src === "music") startSync(); };
-audio.onpause = () => { $("playBtn").textContent = $("npPlay").textContent = "▶"; renderLibrary(); };
+audio.onplay = () => { $("playBtn").textContent = $("npPlay").textContent = "⏸"; markPlaying(); if (A.src === "music") startSync(); };
+audio.onpause = () => { $("playBtn").textContent = $("npPlay").textContent = "▶"; markPlaying(); };
 audio.ontimeupdate = () => { if (!seeking) $("seek").value = audio.duration ? audio.currentTime / audio.duration * 1000 : 0; $("tCur").textContent = fmtT(audio.currentTime); $("tDur").textContent = fmtT(audio.duration); };
 $("seek").oninput = () => { seeking = true; $("tCur").textContent = fmtT($("seek").value / 1000 * audio.duration); };
 $("seek").onchange = () => { audio.currentTime = $("seek").value / 1000 * audio.duration; seeking = false; };
@@ -1649,7 +1742,8 @@ if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) document
 if ("serviceWorker" in navigator && window.isSecureContext) {
   // when a new version is published, switch to it right away (once) instead of showing the old one
   const hadController = !!navigator.serviceWorker.controller; let reloaded = false;
-  navigator.serviceWorker.addEventListener("controllerchange", () => { if (hadController && !reloaded) { reloaded = true; location.reload(); } });
+  navigator.serviceWorker.addEventListener("controllerchange", () => { if (!hadController || reloaded) return; reloaded = true;
+    const go = () => { if (audio.paused && !driver) location.reload(); else setTimeout(go, 5000); }; if (!audio.paused || driver) toast("Update ready: it loads when the show stops"); go(); });
   navigator.serviceWorker.register("sw.js").then(r => r.update()).catch(() => { });
 }
 $("appVersion").textContent = "Version " + APP_VERSION;

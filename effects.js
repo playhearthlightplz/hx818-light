@@ -68,6 +68,7 @@ function closestNative(e, proto) {
   const kind = fxKind(e.name), cols = fxColorKey(e.name);
   let best = null, bestScore = -1;
   for (const [id, name] of P.fx) {
+    if (/pattern|^WLED|^Govee/i.test(name)) continue; // unnamed / special patterns are never a "match"
     const k2 = fxKind(name), c2 = fxColorKey(name);
     let s = 0;
     if (k2 === kind) s += 4; else if (kind === "smooth" && k2 === "jump") s += 1; else if (k2 === "strobe" || kind === "strobe") s -= 3;

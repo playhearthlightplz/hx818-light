@@ -209,6 +209,11 @@ async function getSongMap(t) {
     let m = null; try { const st = await idbGet("map:" + k); if (st && st.v === MAP_VERSION && st.depth >= want) m = st; } catch { }
     if (!m) { m = await analyzeSong(await t.get(), want); m.key = k; storeMap(m); }
     m.key = k; m.mem = mem; m.learn = { offs: [], hits: 0, near: 0 };
+    const g = (t.album && t.album.genre) || ""; m.heardFeel ||= m.feel; m.feel = m.heardFeel;
+    if (/lo-?fi|ambient|sleep|chillhop/i.test(g)) { // calm genres: no blackouts, lightning or crossing build-ups, however loud the mix gets
+      m.feel = "Chill"; m.drops = []; m.highlights = []; m.fills = []; m.sections.forEach(x => { if (/Drop|Build|Peak/.test(x.label)) x.label = "Groove"; });
+    } else if (/edm|hype|dubstep|house|techno/i.test(g) && m.feel === "Chill") m.feel = "Groovy";
+    m.genreFam = /synthwave|retro/i.test(g) ? "cool" : /holiday|christmas/i.test(g) ? "warm" : /chiptune|8.?bit/i.test(g) ? "green" : null;
     try { m.cues = choreograph(m); m.bfx = beatScript(m); } catch (e) { m.cues = null; m.bfx = null; }
     if (mem.syncMs) { const d = mem.syncMs / 1000; m.beats = m.beats.map(t => t + d); m.drops = m.drops.map(t => t + d); m.sections.forEach(x => { x.start += d; x.end += d; }); m.learn.appliedMs = mem.syncMs; } // timing learned on earlier plays
     if (mem.kickHits && mem.kickHits.length) m.learnedKick = mem.kickHits.map(c => c / Math.max(1, mem.plays)); // how often each beat really had a kick

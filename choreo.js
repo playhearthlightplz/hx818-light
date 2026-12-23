@@ -34,7 +34,7 @@ function seeded(str) { let h = 2166136261; for (const ch of str) { h ^= ch.charC
 function choreograph(m) {
   if (!m.barTex || !m.barTex.length) return null;
   const rnd = seeded(m.key || String(m.bpm)), pick = arr => arr[Math.floor(rnd() * arr.length)];
-  const feelFam = { Hype: "rainbow", Chill: "cool", Dark: "cool", Bright: "warm", Groovy: "green" }[m.feel] || "rainbow";
+  const feelFam = m.genreFam || { Hype: "rainbow", Chill: "cool", Dark: "cool", Bright: "warm", Groovy: "green" }[m.feel] || "rainbow";
   const famOf = s => s.theme != null ? FAM_ORDER[(FAM_ORDER.indexOf(feelFam) + s.theme) % FAM_ORDER.length] : feelFam;
   const fills = new Set((m.fills || []).map(b => Math.floor((b - m.down) / 4)));
   const base = Math.round(clamp(35 + (m.bpm - 80) * .6, 20, 90));
@@ -61,6 +61,7 @@ function choreograph(m) {
           c = laser ? { mode: P.travel[0], pattern: "flip4", strip: "calm" } : { mode: k % 8 < 4 ? P.water : P.wave, pattern: "hold", strip: "calm" };
           c.speed = Math.round(clamp(base - 25, 10, 70)); break;
         default: // Groove
+          if (m.feel === "Chill") { c = { mode: k % 16 < 8 ? P.water : P.wave, pattern: "flip4", strip: "calm" }; c.speed = Math.round(clamp(base - 15, 10, 60)); break; }
           c = laser ? { mode: P.travel[k >> 2 & 1], pattern: "flip2", strip: "zap" } : arp ? { mode: P.tail, pattern: "flip2", strip: "punch" } : { mode: k % 8 < 4 ? P.wave : P.race, pattern: "flip4", strip: "punch" };
           c.speed = base;
       }

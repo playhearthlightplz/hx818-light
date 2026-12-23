@@ -120,7 +120,9 @@
           <button data-src="pc">🖥️ PC audio<small>Spotify, games</small></button>
           <button data-src="screen">🎮 Screen colors<small>Match your screen</small></button>
         </div>
-        <div style="margin-top:12px;position:relative"><canvas id="viz" width="1600" height="340"></canvas></div>
+        <div class="stage" id="stageWrap"><canvas id="viz" width="1600" height="520"></canvas>
+          <div class="stageBar"><button class="chip" data-view="stage">Stage</button><button class="chip" data-view="bars">Spectrum</button><button class="chip" id="stageFull" title="Full screen (F)">⛶ Full screen</button></div></div>
+        <div class="pads" id="pads" aria-label="Live pads"></div>
         <div class="moodBox">
           <div class="grow"><div class="muted">Mood right now</div><div class="moodName" id="moodName">—</div></div>
           <div style="text-align:right"><div class="muted">Tempo</div><div class="moodName" id="bpm">—</div></div>
@@ -140,6 +142,21 @@
         </div>
       </div>
 
+      <div class="card" style="grid-column:1/-1">
+        <h2>Show control</h2>
+        <div class="grid3">
+          <div class="slider"><div class="top"><span>Show energy</span><span id="energyVal"></span></div><input type="range" id="energy" min="0" max="100" step="1"></div>
+          <div class="slider"><div class="top"><span>Master dimmer (everything)</span><span id="masterVal"></span></div><input type="range" id="master" min="5" max="100" step="1"></div>
+          <div class="slider"><div class="top"><span>Timing</span><span id="nudgeVal"></span></div><input type="range" id="nudge" min="-200" max="200" step="5"></div>
+        </div>
+        <div class="row"><button id="tuneBtn">🎯 Tune by eye and ear</button><span class="hint grow" style="margin:0" id="leadInfo"></span></div>
+        <p class="hint">Tuning clicks and flashes once a second. Slide <b>Timing</b> until the flash lands on the click.</p>
+        <label class="switch">Flash safety: at most 3 bright flashes a second (for anyone sensitive to strobes) <input type="checkbox" id="safe"></label>
+        <h2 style="margin-top:14px">My looks</h2>
+        <div class="chips" id="looks"></div><p class="hint" id="lookHint" style="margin-top:0">Save your whole music setup (style, colors, tuning, rules) and get it back in one tap.</p>
+        <div class="row" style="margin-top:8px"><input type="text" id="lookName" placeholder="Name this look…" maxlength="24" class="grow" style="width:auto"><button id="lookSave" class="primary">★ Save look</button></div>
+      </div>
+
       <div class="card" id="libraryCard">
         <h2>Music library <span class="sp"></span><span class="muted" id="libCount" style="text-transform:none;letter-spacing:0"></span></h2>
         <div class="row">
@@ -153,8 +170,9 @@
         <div class="row" style="margin-top:10px">
           <input type="search" id="search" placeholder="Search songs…" class="grow" style="width:auto">
           <button id="shuffleAll">🔀 Shuffle all</button>
-          <button id="mapLib" title="Read every song ahead of time and build its custom light show">🧠 Map whole library</button>
+          <button id="mapLib" title="Read the songs shown below ahead of time and build their light shows">🧠 Map these songs</button>
         </div>
+        <div class="chips" id="genres" style="margin-top:10px"></div>
         <div class="albums" id="albums" style="margin-top:12px"></div>
         <div class="albumHead" id="albumHead"></div>
         <div class="tracks" id="tracks"></div>
@@ -202,6 +220,7 @@
         <div class="styles" id="styles"></div>
         <h2 style="margin-top:16px">Colors</h2>
         <select id="palette"></select>
+        <div class="row" style="margin-top:8px"><span class="muted">My palette</span><span id="myPal" class="row" style="gap:4px"></span><button class="chip" id="palAdd">＋</button><button class="chip" id="palDel">－</button><button class="chip" id="palRnd">🎲</button></div>
         <h2 style="margin-top:16px">Tuning</h2>
         <div class="slider"><div class="top"><span>Punch (keeps busy songs from blurring)</span><span id="punchVal"></span></div><input type="range" id="punch" min="0" max="100"></div>
         <div class="slider"><div class="top"><span>Sensitivity</span><span id="sensVal"></span></div><input type="range" id="sens" min="0" max="100"></div>
@@ -286,6 +305,30 @@
       <button id="reconnectAll">↻ Reconnect all</button>
     </div>
     <div class="grid" id="lightCards"></div>
+    <div class="grid" style="margin-top:14px">
+      <div class="card">
+        <h2>Add a Wi-Fi light (WLED)</h2>
+        <p class="hint" style="margin-top:0">WLED strips can color <b>every LED separately</b>, so colors really travel along them with the music. Type the address the WLED app shows.</p>
+        <div class="row" style="margin-top:10px"><input type="text" id="wledIp" placeholder="192.168.1.50" inputmode="url" autocapitalize="off" class="grow" style="width:auto"><button id="wledAdd" class="primary">Connect</button></div>
+      </div>
+      <div class="card">
+        <h2>Which lights work?</h2>
+        <p class="hint" style="margin-top:0" id="famList"></p>
+        <p class="hint">Not listed? Turn on “Show all Bluetooth devices” in Settings, add the light, and run <b>Find the right settings</b>. Lights that need a secure pairing with their own app or hub, such as Philips Hue, can't be controlled from a web page over Bluetooth.</p>
+      </div>
+      <details class="card"><summary><b>Teach a new light</b> <span class="muted">for lights nobody has added yet</span></summary>
+        <p class="hint">If you know the bytes a light expects, type them here in hex. Use RR GG BB where the color goes and LL for the brightness level.</p>
+        <div class="col" style="margin-top:8px">
+          <div class="row"><input type="text" id="t_name_" placeholder="Name" class="grow" style="width:auto"><input type="text" id="t_match_" placeholder="Bluetooth name starts with" class="grow" style="width:auto"></div>
+          <div class="row"><input type="text" id="t_svc_" placeholder="Service, e.g. fff0" class="grow" style="width:auto"><input type="text" id="t_init_" placeholder="Hello command (optional)" class="grow" style="width:auto"></div>
+          <input type="text" id="t_on_" placeholder="On, e.g. 7e 00 04 f0 00 01 ff 00 ef"><input type="text" id="t_off_" placeholder="Off">
+          <input type="text" id="t_rgb_" placeholder="Color, e.g. 7e 00 05 03 RR GG BB 00 ef">
+          <div class="row"><input type="text" id="t_bright_" placeholder="Brightness, with LL (optional)" class="grow" style="width:auto"><select id="t_bmax_" style="width:auto"><option value="100">LL is 0–100</option><option value="255">LL is 0–255</option></select></div>
+          <select id="t_check_"><option value="">No checksum</option><option value="xor">Add XOR checksum</option><option value="sum">Add sum checksum</option></select>
+          <div class="row"><button id="teachTry" class="grow">Try red</button><button id="teachSave" class="primary grow">Save light</button></div>
+          <p class="hint" id="teachMsg" role="status"></p>
+        </div></details>
+    </div>
     <p class="hint" id="noLights">No lights yet. Tap <b>Add light</b> and pick your HX-818 or Keepsmile strip. Add each light one at a time.</p>
   </section>
 
@@ -328,6 +371,7 @@
         <h2>Connection</h2>
         <label class="switch">Show all Bluetooth devices when adding <input type="checkbox" id="showAll"></label>
         <label class="switch">Reconnect automatically <input type="checkbox" id="autoRe" checked></label>
+        <label class="switch">Keep the screen awake during a show <input type="checkbox" id="awake"></label>
         <div class="slider" style="margin-top:10px"><div class="top"><span>Max updates per second (per light)</span><span id="rateVal"></span></div>
           <input type="range" id="rate" min="5" max="50"></div>
         <p class="hint">Lower this if music sync stutters or a light disconnects. Light-specific settings are on the <b>Lights</b> tab.</p>
@@ -352,7 +396,9 @@
           <div><kbd>L</kbd> lights on / off</div>
           <div><kbd>S</kbd> start / stop sync</div>
           <div><kbd>R</kbd> surprise me</div>
-          <div><kbd>T</kbd> tap tempo</div>
+          <div><kbd>T</kbd> tap tempo &nbsp; <kbd>F</kbd> full-screen stage</div>
+          <div><kbd>Z</kbd> strobe <kbd>X</kbd> white hit <kbd>C</kbd> blackout <kbd>V</kbd> freeze</div>
+          <div><kbd>B</kbd> rainbow <kbd>N</kbd> color hit <kbd>M</kbd> drop</div>
           <div><kbd>1</kbd>–<kbd>7</kbd> switch tabs</div>
         </div>
       </div>
@@ -394,11 +440,13 @@
 
 <script src="utils.js"></script>
 <script src="protocols.js"></script>
+<script src="families.js"></script>
 <script src="scenes.js"></script>
 <script src="transitions.js"></script>
 <script src="effects.js"></script>
 <script src="songmap.js"></script>
 <script src="choreo.js"></script>
 <script src="app.js"></script>
+<script src="extras.js"></script>
 </body>
 </html>
