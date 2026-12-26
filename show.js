@@ -29,6 +29,10 @@ const inSpan = (list, t) => list.find(r => t >= r[0] && t < r[1]);
 // how bright a hit still is: full for "hold" (so slow lights catch it), then a natural fade
 const glowOf = (l, i, t, tau, hold) => i < 0 ? 0 : (a => l.s[i] * (a < hold ? 1 : Math.exp(-(a - hold) / tau)))(t - l.t[i]);
 
+const FORM_FOR = { duo: "swap", wub: "wave", gate: "unison" }; // some looks only work with one formation
+// chopped patterns run as fast as the slowest light can really follow
+const gateRate = () => { const per = DIR.per, lat = Math.max(40, ...T().map(l => l.lat || 60)); return per / 4 > lat * 1.05 ? 4 : 2; };
+const GATES = [[1, .08, .7, .35], [1, .5, .08, .8], [.8, .08, 1, .08], [1, .7, .4, .15]];
 function dirRead(now) {
   const m = S.map; if (!m || !m.kicks) return null; const d = m.dir ||= dirPrep(m), D = DIR;
   D.m = m; D.d = d; D.now = now; let t = dirNow(); D.next = nextHit(t); if (D.next - t < 14) { t = D.next + .5; D.next = nextHit(t); } D.t = t; // a hit is due any moment: this frame IS the hit
@@ -40,6 +44,9 @@ function dirRead(now) {
   const four = D.per * 4; D.drums = clamp(((d.k.t[D.ki - 2] ?? -1e9) > t - four ? .5 : 0) + ((d.s.t[D.si - 1] ?? -1e9) > t - four ? .5 : 0)); // are the drums playing right now?
   D.stop = inSpan(d.stops, t); D.roll = !d.chill && inSpan(d.rolls, t);
   D.back = d.stops.find(s => t >= s[1] && t < s[1] + 260); // the slam when the music comes back
+  D.look = AUTO.on ? AUTO.look : null; const bar = Math.max(0, S.barN || 0);
+  D.fill = !!D.look && D.hot && !d.chill && bar % 8 === 7 && S.barBeat === 3; // the last beat of every 8 bars in a drop: a quick stutter into the next look
+  if (D.look && FORM_FOR[D.look]) D.form = FORM_FOR[D.look];
   D.pre = S.toDrop > 0 && S.toDrop * 1000 < D.per * .9;
   // colors: the chord picks the color, the part of the song picks the palette; glide to a new chord instead of jumping
   const pal = $("palette").value === "auto" ? (S.drop || now - S.lastDrop < 8000 && D.hot ? RAINBOW7 : D.cue.colors || curPal()) : curPal();
@@ -94,7 +101,19 @@ function dirLight(i, n, hold = 60) {
     c = ss > kk ? mix(c2, WHITE, chill ? 0 : D.hot ? .55 * ss : .25 * ss) : c1; // snares answer in the opposite color
     if (z > Math.max(kk, ss)) c = mix(c, LASER, z * .7);
     if (h > .3 && h > Math.max(kk, ss)) c = mix(c, WHITE, h * .3);
+    const hit = Math.max(kk, ss);
+    switch (D.look) { // Full Auto's looks: same exact timing, drawn differently
+      case "dark": v = Math.max(Math.pow(hit, 1.9), z * .35); break;                                        // pitch black between hits
+      case "spin": c = mix(hsv((D.ki + D.si) * 77 + i * (360 / Math.max(2, n)), 1, 1), WHITE, ss > kk ? .3 * ss : 0); v = Math.max(.12 + .2 * D.bass, hit); break; // a new color on every hit
+      case "gate": { const r = gateRate(), st = Math.floor(D.phase * r) * (4 / r), g = GATES[(Math.max(0, S.barN || 0) >> 1) % GATES.length][(st + i * 2) % 4]; v = Math.max(g * (.4 + .45 * D.loud), hit); if (ss <= kk) c = mix(c1, c2, g < .5 ? .6 : 0); break; }
+      case "wub": v = Math.max(.04 + .96 * Math.pow(D.bass, 1.5), hit * .9); c = ss > .5 ? c : mix(c1, c2, D.lead); break; // brightness IS the bass line
+      case "duo": v = Math.max(.34 + .2 * D.loud, hit * (chill ? .7 : 1)); c = mix(i % 2 ? c2 : c1, WHITE, chill ? 0 : ss * .35); break; // solid, clean colors with hits on top
+      case "sing": v = .14 + .5 * D.lead + .15 * D.loud + .3 * hit; c = c1; break;
+      case "sparkle": v = Math.max(.16 + .25 * D.loud, z * .7, h * .4, hit * .5); c = mix(i % 2 ? c2 : c1, WHITE, z * .5); break;
+    }
   }
+  if (D.soft && D.look === "sparkle") { v = Math.max(.1 + .3 * D.lead, z * .75, h * .35, k * .5 * D.drums); c = mix(i % 2 ? c2 : c1, WHITE, z * .55); }
+  if (D.fill && !D.roll) { const r = gateRate(), st = Math.floor(D.phase * r); c = (st + i) % 2 ? c2 : WHITE; v = (D.phase * r) % 1 < .6 ? 1 : .06; }
   if (D.roll) { // drum roll: every hit flips the lights, brighter and brighter
     const li = Math.max(d.k.t[D.ki] || 0, d.s.t[D.si] || 0), nth = D.ki + D.si, p = (D.t - D.roll[0]) / Math.max(1, D.roll[1] - D.roll[0]);
     c = (nth + i) % 2 ? WHITE : c2; v = (.45 + .55 * p) * ((D.t - li) < 45 + hold * .5 ? 1 : .15);
@@ -116,7 +135,7 @@ renderStyles();
 // what the Director is doing, in words
 function dirInfo() {
   const D = DIR, v = D.d.chord[D.beat], ch = v == null ? "" : CHORD_N[v % 12] + (v > 11 ? "m" : "");
-  const txt = D.stop ? "■ Stop!" : D.pre ? "…wait for it" : D.roll ? "🥁 Drum roll" : `${D.part} · ${n1() > 1 ? FORMS[D.form] : "solo"}${ch ? " · chord " + ch : ""}`;
+  if (AUTO.on) return; const txt = D.stop ? "■ Stop!" : D.pre ? "…wait for it" : D.roll ? "🥁 Drum roll" : `${D.part} · ${n1() > 1 ? FORMS[D.form] : "solo"}${ch ? " · chord " + ch : ""}`;
   if (txt !== D.who) { D.who = txt; $("ruleNow").textContent = txt; }
 }
 const n1 = () => T().length;
@@ -129,6 +148,8 @@ function dirWall(ls, now) {
     ki = peekEv(d.k, t), si = peekEv(d.s, t), hold = clamp(ls[0].lat || 60, 45, 120), tau = D.per * (D.hot ? .3 : .45), chill = d.chill;
   const k = glowOf(d.k, ki, t, tau, hold), s = glowOf(d.s, si, t, tau * .7, hold) * (D.form === "answer" ? .5 : .8);
   let v = D.soft || chill ? Math.max(.2 + .4 * D.lead * (1 - .5 * D.drums) + .1 * D.loud, k * (.3 + .45 * D.drums), s * .6 * D.drums) : D.build ? .2 + .4 * D.build + .4 * Math.exp(-((D.phase * (D.build > .6 ? 2 : 1)) % 1) * 2.4) : (D.hot ? .16 : .22) + .16 * D.bass + .75 * Math.max(k, s);
+  if (D.hot && D.look === "dark") v = .05 + .95 * Math.pow(Math.max(k, s), 1.2); else if (D.look === "wub" && !D.soft) v = Math.max(.08 + .9 * Math.pow(D.bass, 1.4), k, s);
+  if (AUTO.finale && D.hot) v = Math.max(v, .28); // the wall light's colors keep racing through the final drop
   const e = $("energy").value / 50; v = clamp(v); v = e <= 1 ? v + (.6 - v) * (1 - e) * .6 : Math.pow(v, 1 + (e - 1) * .6);
   const end = D.m.dur * 1000 - D.t; if (end < 6000) v *= clamp(end / 6000);
   if (safeOn()) v = safeLevel(DW.safe ||= {}, v, now);

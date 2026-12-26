@@ -1,6 +1,6 @@
 ﻿// Caches the app so it opens offline once installed (network first, so updates show up right away).
-const CACHE = "hx818-v24";
-const FILES = ["./", "index.html", "styles.css", "utils.js", "protocols.js", "families.js", "scenes.js", "transitions.js", "effects.js", "songcore.js", "songmap.js", "choreo.js", "app.js", "extras.js", "show.js", "manifest.json", "icon.svg"];
+const CACHE = "hx818-v25";
+const FILES = ["./", "index.html", "styles.css", "utils.js", "protocols.js", "families.js", "scenes.js", "transitions.js", "effects.js", "songcore.js", "songmap.js", "choreo.js", "app.js", "extras.js", "show.js", "auto.js", "manifest.json", "icon.svg"];
 self.addEventListener("install", e => { self.skipWaiting(); e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES))); });
 self.addEventListener("activate", e => e.waitUntil(
   caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim())));

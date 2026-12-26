@@ -45,7 +45,7 @@ function songKey(t) { return t.album.key + "/" + t.name; }
 const MEM_LEVELS = ["", "tempo, beats, parts & drops", "+ drum pattern & fills", "+ repeated parts & big moments", "+ fine-tuned beat timing & learned accents"];
 async function loadMem(k) { try { return (await idbGet("mem:" + k)) || { plays: 0, offsetMs: 0, kickHits: [], lock: 0 }; } catch { return { plays: 0, offsetMs: 0, kickHits: [], lock: 0 }; } }
 const MAP_VERSION = 5; // bump when the analysis changes, so old stored maps are redone
-async function storeMap(m) { const { mem, learn, kickSeen, fillSet, hlSet, cues, bfx, dir, saved, ...plain } = m; plain.v = MAP_VERSION; try { await idbSet("map:" + m.key, plain); } catch { } }
+async function storeMap(m) { const { mem, learn, kickSeen, fillSet, hlSet, cues, bfx, dir, autoPlan, saved, ...plain } = m; plain.v = MAP_VERSION; try { await idbSet("map:" + m.key, plain); } catch { } }
 // A ready-made file of song maps (lumen-maps.gz): in the music folder it loads by itself, or use Import
 async function importMaps(file) {
   const d = JSON.parse(await new Response(file.stream().pipeThrough(new DecompressionStream("gzip"))).text());

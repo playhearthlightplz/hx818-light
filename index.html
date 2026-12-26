@@ -103,6 +103,14 @@
   <!-- SYNC -->
   <section class="page" id="page-sync">
     <div class="grid">
+      <div class="card autoCard" id="autoCard" style="grid-column:1/-1">
+        <div class="autoTop"><div class="grow"><div class="autoTitle">⚡ Full Auto</div><div class="muted" id="autoHint"></div></div><button id="autoBtn" class="autoBtn" aria-label="Full Auto" aria-pressed="false">OFF</button></div>
+        <div class="autoNow">
+          <div><span>Now</span><b id="autoPart">—</b></div><div><span>Look</span><b id="autoLook">—</b></div>
+          <div><span>Colors</span><div class="autoPal" id="autoPal"></div></div><div><span>Intensity</span><div class="bar"><i id="autoMeter"></i></div></div>
+        </div>
+        <div class="autoNext" id="autoNext" aria-live="off"></div>
+      </div>
       <div class="card" style="grid-column:1/-1">
         <div class="np" id="np">
           <div class="npCover" id="npCover"></div>
@@ -196,7 +204,7 @@
         <div class="slider"><div class="top"><span>Smoothness</span><span id="scrSmoothVal"></span></div><input type="range" id="scrSmooth" min="0" max="95" value="60"></div>
       </div>
 
-      <div class="card">
+      <div class="card autoDim">
         <h2>Beat rules</h2>
         <label for="reactTo">React to</label><select id="reactTo"></select>
         <label for="between" style="display:block;margin-top:10px">Between hits</label><select id="between"></select>
@@ -215,7 +223,7 @@
         <select id="varEvery"><option value="rand">Random moments (surprise)</option><option value="8">Every 8 beats</option><option value="16">Every 16 beats</option><option value="32">Every 32 beats</option></select>
         <p class="hint">Now: <b id="ruleNow"></b>. Lights also go dark by themselves when the music goes quiet.</p>
       </div>
-      <div class="card">
+      <div class="card autoDim">
         <h2>Reaction style</h2>
         <div class="styles" id="styles"></div>
         <h2 style="margin-top:16px">Colors</h2>
@@ -449,5 +457,6 @@
 <script src="app.js"></script>
 <script src="extras.js"></script>
 <script src="show.js"></script>
+<script src="auto.js"></script>
 </body>
 </html>

@@ -4,7 +4,7 @@
    Sections: lights · targets & output · home · scenes · effects · lights tab · audio engine ·
              screen sync · library & player · timers · settings · init */
 
-const APP_VERSION = "24";
+const APP_VERSION = "25";
 const LOG = []; function log(m) { LOG.unshift(new Date().toLocaleTimeString() + "  " + m); if (LOG.length > 200) LOG.length = 200; LOG.dirty = true; }
 setInterval(() => { if (LOG.dirty && $("page-settings").classList.contains("on")) { LOG.dirty = false; $("log").textContent = LOG.join("\n"); } }, 500);
 let toastT; function toast(m) { const t = $("toast"); t.textContent = m; t.classList.add("show"); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove("show"), 2400); }
@@ -919,6 +919,7 @@ function analyze(now) {
   else if (S.build > .6) setSection("Build-up", now);
   else if (now - S.kick.last < 1500) setSection("Groove", now);
   applySongMap(now);
+  if (typeof AUTO !== "undefined") AUTO.run(now);
 }
 
 const PALETTES = {
