@@ -1,11 +1,11 @@
 ﻿// Caches the app so it opens offline once installed (network first, so updates show up right away).
-const CACHE = "hx818-v22";
-const FILES = ["./", "index.html", "styles.css", "utils.js", "protocols.js", "families.js", "scenes.js", "transitions.js", "effects.js", "songmap.js", "choreo.js", "app.js", "extras.js", "manifest.json", "icon.svg"];
+const CACHE = "hx818-v23";
+const FILES = ["./", "index.html", "styles.css", "utils.js", "protocols.js", "families.js", "scenes.js", "transitions.js", "effects.js", "songcore.js", "songmap.js", "choreo.js", "app.js", "extras.js", "manifest.json", "icon.svg"];
 self.addEventListener("install", e => { self.skipWaiting(); e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES))); });
 self.addEventListener("activate", e => e.waitUntil(
   caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim())));
 self.addEventListener("fetch", e => {
   if (e.request.method !== "GET" || !e.request.url.startsWith(self.location.origin)) return;
-  e.respondWith(fetch(e.request).then(r => { const c = r.clone(); caches.open(CACHE).then(x => x.put(e.request, c)); return r; })
+  e.respondWith(fetch(e.request).then(r => { if (r.ok) { const c = r.clone(); caches.open(CACHE).then(x => x.put(e.request, c)); } return r; })
     .catch(() => caches.match(e.request)));
 });

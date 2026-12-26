@@ -4,7 +4,7 @@
    Sections: lights · targets & output · home · scenes · effects · lights tab · audio engine ·
              screen sync · library & player · timers · settings · init */
 
-const APP_VERSION = "22";
+const APP_VERSION = "23";
 const LOG = []; function log(m) { LOG.unshift(new Date().toLocaleTimeString() + "  " + m); if (LOG.length > 200) LOG.length = 200; LOG.dirty = true; }
 setInterval(() => { if (LOG.dirty && $("page-settings").classList.contains("on")) { LOG.dirty = false; $("log").textContent = LOG.join("\n"); } }, 500);
 let toastT; function toast(m) { const t = $("toast"); t.textContent = m; t.classList.add("show"); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove("show"), 2400); }
@@ -799,16 +799,16 @@ function applySongMap(now) {
   S.arousal = lerp(S.arousal, s.e, .05);
 }
 // ── Rhythm sync check ──
-// Every ~8 s, compare the rhythm the listener actually heard (kick + snare energy over time) with the rhythm the
+// Every ~4 s, compare the last 8 s of the rhythm the listener actually heard (kick + snare energy over time) with the rhythm the
 // song map predicts, and find the time shift where they line up best. One wrong kick can't fool it, and off-beat
 // bass is out of the search range. The listener itself always hears things a bit late (same for every song), so that
 // shared delay is learned across songs; only the difference for THIS song gets corrected, live and for next time.
 const SYNC = { buf: [], lastCheck: 0, status: "" };
 function syncListen(tt, v) {
   const m = SONG.map; if (!m || !m.kick) return;
-  const b = SYNC.buf; if (b.length && tt < b[b.length - 1][0] - .3) b.length = 0; // seeked back
+  const b = SYNC.buf; if (b.length && tt < b[b.length - 1][0] - .3) { b.length = 0; SYNC.lastCheck = tt; } // seeked back
   b.push([tt, v]); while (b.length && tt - b[0][0] > 8) b.shift();
-  if (tt - SYNC.lastCheck < 8 || b.length < 150) return;
+  if (tt - SYNC.lastCheck < 4 || b.length < 150 || tt - b[0][0] < 6) return; // first look after ~6 s, then every 4 s
   SYNC.lastCheck = tt; syncCheck(m); showSync();
 }
 function showSync() { const L = SONG.map && SONG.map.learn; if ($("syncStatus")) $("syncStatus").textContent = SYNC.status + (L && L.appliedMs ? ` (timing shifted ${L.appliedMs > 0 ? "+" : ""}${Math.round(L.appliedMs)} ms)` : ""); }
@@ -828,14 +828,15 @@ function syncCheck(m) {
   let best = -Infinity, bestLag = 0;
   for (let lag = centre - span; lag <= centre + span + 1e-4; lag += .01) { const sc = score(lag); if (sc > best) { best = sc; bestLag = lag; } }
   const L = m.learn;
-  if (best <= 0 || Math.abs(bestLag - centre) > span - .011) { SYNC.status = "checking sync…"; return; } // no clear match, or it ran into the edge
+  if (best <= 0 || Math.abs(bestLag - centre) > span - .011) { SYNC.status = "on the beat map ✓ · fine-tuning…"; return; } // no clear match, or it ran into the edge
   // is half a beat away almost as good? then the song's off-beat bass makes this reading unreliable: skip it
   const half = 30 / m.bpm, alt = Math.max(score(bestLag - half), score(bestLag + half));
-  if (alt > best * .85) { SYNC.status = "checking sync (off-beat bass, being careful)…"; return; }
+  if (alt > best * .85) { SYNC.status = "on the beat map ✓ · off-beat bass, being careful"; return; }
   (L.lags ||= []).push(Math.round(bestLag * 1000) + (L.appliedMs || 0)); // what we'd have measured with no correction
-  if (L.lags.length < 3) { SYNC.status = "checking sync…"; return; }
+  if (L.lags.length < 3) { SYNC.status = "on the beat map ✓ · fine-tuning…"; return; }
   const srt = [...L.lags].sort((x, y) => x - y), med = srt[srt.length >> 1], spread = srt[Math.floor(srt.length * .75)] - srt[Math.floor(srt.length * .25)];
-  if (spread > 45) { SYNC.status = "checking sync (busy song)…"; return; }
+  if (spread > (L.lags.length < 5 ? 20 : 45)) { // early on, only trust readings that agree closely
+    SYNC.status = "on the beat map ✓ · busy song, still fine-tuning"; return; }
   if (!L.counted) { L.counted = true; const list = load("listenLags", []); list.push(med); save("listenLags", list.slice(-15)); } // this song's reading joins the reference
   const want = clamp(med - base, -100, 100), have = L.appliedMs || 0, step = clamp((want - have) * .6, -40, 40); // negative = script late -> move beats earlier
   if (Math.abs(want - have) >= 15) { // this song's script is early/late: shift it now, a bit at a time
@@ -1422,6 +1423,7 @@ function drawScreenZones(w, h) {
 
 // ───────────────────────── library & player ─────────────────────────
 let tracks = [], albums = [], queue = [], cur = -1, curAlbum = null, shuffle = load("shuffle", false), repeat = load("repeat", "all"), curUrl = null, seeking = false;
+const MAPS_RE = /^lumen-maps.*\.gz$/i;
 const AUDIO_RE = /\.(mp3|m4a|aac|wav|ogg|oga|opus|flac|webm)$/i, IMG_RE = /\.(jpe?g|png|webp)$/i;
 const parseTitle = name => { const p = name.replace(/\.[^.]+$/, "").split(" - "); return p[p.length - 1].replace(/^\d{1,3}\s*[-._)]?\s+/, "").trim() || name; };
 const parseAlbum = folder => { const p = folder.split(" - "); return p.length > 1 ? { name: p[p.length - 1], artist: p.slice(0, -1).join(" - ") } : { name: folder, artist: "" }; };
@@ -1439,11 +1441,16 @@ async function addEntries(entries) {
   albums.forEach(a => a.tracks.sort((x, y) => x.name.localeCompare(y.name, undefined, { numeric: true })));
   albums.sort((x, y) => x.genre.localeCompare(y.genre) || x.num - y.num || x.name.localeCompare(y.name)); tracks = albums.flatMap(a => a.tracks);
   renderLibrary(); toast(`Loaded ${tracks.length} songs in ${albums.length} albums`);
+  const mf = entries.find(e => MAPS_RE.test(e.name)); if (mf) loadMapsFile(mf).catch(e => log("maps file: " + e.message));
+}
+async function loadMapsFile(e) { // only when it's new or changed
+  const f = await e.get(), sig = f.size + ":" + f.lastModified; if (load("mapsFile", "") === sig) return;
+  const n = await importMaps(f); save("mapsFile", sig); toast(`${n} ready-made light shows loaded`);
 }
 async function walkDir(dir, path = [], out = []) {
   for await (const [name, h] of dir.entries()) {
     if (h.kind === "directory") await walkDir(h, [...path, name], out);
-    else if (AUDIO_RE.test(name) || IMG_RE.test(name)) out.push({ path, name, get: () => h.getFile() });
+    else if (AUDIO_RE.test(name) || IMG_RE.test(name) || MAPS_RE.test(name)) out.push({ path, name, get: () => h.getFile() });
   }
   return out;
 }
@@ -1559,16 +1566,21 @@ $("mapLib").onclick = async () => {
   if (mappingLib) { mappingLib = false; return; }
   if (!tracks.length) return toast("Choose your music folder first");
   mappingLib = true; $("mapLib").textContent = "■ Stop mapping"; let done = 0, skipped = 0; const todo = visibleTracks().slice(), t0 = performance.now();
+  const jobs = new Set(); let failed = 0, fresh = 0;
   for (const t of todo) {
     if (!mappingLib) break;
     const k = songKey(t); let stored = null; try { stored = await idbGet("map:" + k); } catch { }
     if (stored && stored.depth >= 4 && stored.v === MAP_VERSION) { skipped++; done++; continue; }
-    const fresh = done - skipped, left = fresh > 2 ? (performance.now() - t0) / fresh * (todo.length - done) / 60000 : 0;
-    $("libHint").textContent = `Mapping ${done + 1} of ${todo.length}: ${t.title}…${left ? ` about ${Math.max(1, Math.round(left))} min left` : ""}`;
-    try { const m = await analyzeSong(await t.get(), 4); m.key = k; await storeMap(m); } catch (e) { log("map " + t.title + ": " + e.message); }
-    done++; await sleep(30); // keep the lights and music smooth while mapping
+    while (jobs.size >= 3) await Promise.race(jobs); // a few songs in memory at most
+    const left = fresh > 4 ? (performance.now() - t0) / fresh * (todo.length - done) / 60000 : 0;
+    $("libHint").textContent = `Mapping ${done + 1} of ${todo.length}: ${t.title}…${left ? ` about ${Math.max(1, Math.round(left))} min left at most` : ""}`;
+    try { // read one file at a time; the math for the last one runs in the background meanwhile
+      const ab = await readFile(await t.get());
+      const j = analyzeBytes(ab).then(m => { m.key = k; return storeMap(m); }).catch(e => { failed++; log("map " + t.title + ": " + e.message); }).finally(() => { jobs.delete(j); done++; fresh++; }); jobs.add(j);
+    } catch (e) { failed++; done++; log("map " + t.title + ": " + e.message); }
   }
-  $("libHint").textContent = `${mappingLib ? "Mapped" : "Stopped after"} ${done} songs (${skipped} were already done).${mappingLib ? " Each has its own show ready." : " Tap again to carry on."}`;
+  await Promise.all(jobs);
+  $("libHint").textContent = `${mappingLib ? "Mapped" : "Stopped after"} ${done - failed} songs (${skipped} were already done${failed ? `, ${failed} couldn't be read` : ""}).${mappingLib ? " Each has its own show ready." : " Tap again to carry on."}`;
   mappingLib = false; $("mapLib").textContent = "🧠 Map these songs";
 };
 $("shuffleAll").onclick = () => { if (!tracks.length) return toast("Choose your music folder first"); curAlbum = null; playList(genreTracks(), null, 0, true); };
@@ -1580,6 +1592,10 @@ async function playIndex(i, skipped = 0) {
   if (!queue.length) queue = visibleTracks().slice(); if (!queue.length) return;
   cur = (i + queue.length) % queue.length; const t = queue[cur], token = ++playToken;
   try {
+    ensureCtx();
+    // map first, then play: the lights are locked on from the first beat. Never hold the music back for long.
+    $("mapInfo").textContent = `Getting ${t.title} ready…`;
+    await Promise.race([getSongMap(t).catch(() => { }), sleep(3000)]); if (token !== playToken) return;
     const f = await t.get(); if (token !== playToken) return;
     if (curUrl) URL.revokeObjectURL(curUrl); curUrl = URL.createObjectURL(f);
     ensureCtx(); if (A.src !== "music") await setSource("music");
@@ -1605,7 +1621,7 @@ function readSongMap(t) {
     $("mapInfo").textContent = `${Math.round(m.bpm)} BPM · ${m.feel} · ${m.sections.length} parts · ${m.drops.length} drop${m.drops.length === 1 ? "" : "s"}${th}${fl}${m.cues ? " · custom show: " + choreoSummary(m.cues) : ""}`;
     renderScript(m);
     $("memInfo").textContent = `Played ${mem.plays}× before · knowledge level ${m.depth}/4: ${MEM_LEVELS.slice(1, m.depth + 1).join(" ")}${m.refinedMs != null ? ` · beats fine-tuned (avg ${m.refinedMs} ms)` : ""}${m.depth < 4 ? " · learns more next time" : ""}`;
-    const nx = queue[cur + 1]; if (nx) setTimeout(() => getSongMap(nx).catch(() => { }), 3000); // read the next song early
+    setTimeout(async () => { for (let k = 1; k <= 3; k++) { const nx = queue[cur + k]; if (!nx || queue[cur] !== t) return; await getSongMap(nx).catch(() => { }); } }, 1500); // get the next three songs ready, so skipping is instant too
   }).catch(e => { $("mapInfo").textContent = "Couldn't read this song — reacting live instead"; log("song map: " + e.message); });
 }
 function next(auto) {
@@ -1635,7 +1651,8 @@ $("shufBtn").onclick = () => { shuffle = !shuffle; save("shuffle", shuffle); upd
 $("repBtn").onclick = () => { repeat = repeat === "all" ? "one" : repeat === "one" ? "off" : "all"; save("repeat", repeat); updateModes(); toast("Repeat: " + repeat); };
 if ("mediaSession" in navigator) { navigator.mediaSession.setActionHandler("play", () => audio.play()); navigator.mediaSession.setActionHandler("pause", () => audio.pause());
   navigator.mediaSession.setActionHandler("nexttrack", () => next(false)); navigator.mediaSession.setActionHandler("previoustrack", prev); }
-function idb() { return new Promise((res, rej) => { const r = indexedDB.open("lumen", 1); r.onupgradeneeded = () => r.result.createObjectStore("kv"); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); }
+let dbP = null; // one shared connection
+function idb() { return dbP ||= new Promise((res, rej) => { const r = indexedDB.open("lumen", 1); r.onupgradeneeded = () => r.result.createObjectStore("kv"); r.onsuccess = () => { r.result.onclose = r.result.onversionchange = () => { r.result.close(); dbP = null; }; res(r.result); }; r.onerror = () => { dbP = null; rej(r.error); }; }); }
 async function idbSet(k, v) { const db = await idb(); return new Promise(r => { const tx = db.transaction("kv", "readwrite"); tx.objectStore("kv").put(v, k); tx.oncomplete = r; }); }
 async function idbGet(k) { const db = await idb(); return new Promise(r => { const q = db.transaction("kv").objectStore("kv").get(k); q.onsuccess = () => r(q.result); q.onerror = () => r(null); }); }
 async function restoreLibrary() {
@@ -1708,7 +1725,8 @@ $("importBtn").onclick = () => $("importInput").click();
 $("forgetSongs").onclick = async () => { if (!confirm("Forget everything Lumen learned about your songs? It will start learning again from scratch.")) return;
   const db = await idb(); await new Promise(r => { const tx = db.transaction("kv", "readwrite"), st = tx.objectStore("kv"); st.openCursor().onsuccess = e => { const c = e.target.result; if (!c) return; if (String(c.key).startsWith("mem:")) c.delete(); c.continue(); }; tx.oncomplete = r; });
   SONGMAPS.clear(); toast("Song memory cleared"); };
-$("importInput").onchange = async e => { try { const data = JSON.parse(await e.target.files[0].text());
+$("importInput").onchange = async e => { const mapsF = e.target.files[0]; if (mapsF && /\.gz$/i.test(mapsF.name)) { e.target.value = ""; toast("Loading light shows…"); try { toast(`${await importMaps(mapsF)} ready-made light shows loaded`); } catch (x) { toast("Couldn't use that file: " + x.message); } return; }
+  try { const data = JSON.parse(await e.target.files[0].text());
   Object.entries(data).forEach(([k, v]) => { if (k.startsWith("hx818.") && typeof v === "string") localStorage.setItem(k, v); }); toast("Imported — reloading"); setTimeout(() => location.reload(), 800); }
   catch { toast("That file isn't a Lumen backup"); } };
 
