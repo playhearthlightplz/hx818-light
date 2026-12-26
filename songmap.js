@@ -44,8 +44,8 @@ function songKey(t) { return t.album.key + "/" + t.name; }
 // ── Song memory: every play re-maps the song a level deeper and keeps what it learned while listening ──
 const MEM_LEVELS = ["", "tempo, beats, parts & drops", "+ drum pattern & fills", "+ repeated parts & big moments", "+ fine-tuned beat timing & learned accents"];
 async function loadMem(k) { try { return (await idbGet("mem:" + k)) || { plays: 0, offsetMs: 0, kickHits: [], lock: 0 }; } catch { return { plays: 0, offsetMs: 0, kickHits: [], lock: 0 }; } }
-const MAP_VERSION = 4; // bump when the analysis changes, so old stored maps are redone
-async function storeMap(m) { const { mem, learn, kickSeen, fillSet, hlSet, cues, bfx, saved, ...plain } = m; plain.v = MAP_VERSION; try { await idbSet("map:" + m.key, plain); } catch { } }
+const MAP_VERSION = 5; // bump when the analysis changes, so old stored maps are redone
+async function storeMap(m) { const { mem, learn, kickSeen, fillSet, hlSet, cues, bfx, dir, saved, ...plain } = m; plain.v = MAP_VERSION; try { await idbSet("map:" + m.key, plain); } catch { } }
 // A ready-made file of song maps (lumen-maps.gz): in the music folder it loads by itself, or use Import
 async function importMaps(file) {
   const d = JSON.parse(await new Response(file.stream().pipeThrough(new DecompressionStream("gzip"))).text());
@@ -63,7 +63,7 @@ async function getSongMap(t) {
     m.key = k; m.mem = mem; m.learn = { offs: [], hits: 0, near: 0 };
     const g = (t.album && t.album.genre) || ""; m.heardFeel ||= m.feel; m.feel = m.heardFeel;
     if (/lo-?fi|ambient|sleep|chillhop/i.test(g)) { // calm genres: no blackouts, lightning or crossing build-ups, however loud the mix gets
-      m.feel = "Chill"; m.drops = []; m.highlights = []; m.fills = []; m.sections.forEach(x => { if (/Drop|Build|Peak/.test(x.label)) x.label = "Groove"; });
+      m.feel = "Chill"; m.calm = true; m.drops = []; if (m.rolls) m.rolls = []; m.highlights = []; m.fills = []; m.sections.forEach(x => { if (/Drop|Build|Peak/.test(x.label)) x.label = "Groove"; });
     } else if (/edm|hype|dubstep|house|techno/i.test(g) && m.feel === "Chill") m.feel = "Groovy";
     m.genreFam = /synthwave|retro/i.test(g) ? "cool" : /holiday|christmas/i.test(g) ? "warm" : /chiptune|8.?bit/i.test(g) ? "green" : null;
     try { m.cues = choreograph(m); m.bfx = beatScript(m); } catch (e) { m.cues = null; m.bfx = null; }

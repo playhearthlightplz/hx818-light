@@ -4,7 +4,7 @@
    Sections: lights · targets & output · home · scenes · effects · lights tab · audio engine ·
              screen sync · library & player · timers · settings · init */
 
-const APP_VERSION = "23";
+const APP_VERSION = "24";
 const LOG = []; function log(m) { LOG.unshift(new Date().toLocaleTimeString() + "  " + m); if (LOG.length > 200) LOG.length = 200; LOG.dirty = true; }
 setInterval(() => { if (LOG.dirty && $("page-settings").classList.contains("on")) { LOG.dirty = false; $("log").textContent = LOG.join("\n"); } }, 500);
 let toastT; function toast(m) { const t = $("toast"); t.textContent = m; t.classList.add("show"); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove("show"), 2400); }
@@ -172,7 +172,7 @@ function rawOut(l, c) {
   l.shown = c.map(x => clamp(x, 0, 255));
   if (l.P.pixels && l.cfg.pix !== "off") o = pixelRipple(l, o);
   const wait = driver ? LEAD.hold + Math.max(0, LEAD.lag - lagOf(l)) : 0; // this light answers faster than the slowest one: wait for it
-  if (wait > 12) { (l.held ||= []).push([performance.now() + wait, o]); if (l.held.length > 40) l.held.shift(); } else { l.held = null; l.sendColor(o); }
+  if (wait > 12) { (l.held ||= []).push([performance.now() + wait, o]); if (l.held.length > 40) l.held.shift(); } else { l.held = null; if (typeof keepClear === "function" && keepClear(l)) return; l.sendColor(o); }
 }
 function flushHeld(now) { for (const l of lights) if (l.held && l.held.length) { let o = null; while (l.held.length && l.held[0][0] <= now) o = l.held.shift()[1]; if (o) l.sendColor(o); } }
 // Lights whose LEDs are separate: each new color enters at one point and travels along the strip.
@@ -261,9 +261,9 @@ function clearFx() { if (!curFxKey && !fxNative) return; curFxKey = null; fxNati
 
 // master loop: audio analysis, then the active driver paints every target light
 let lastTick = performance.now();
-function tick() {
+function tick(exact) { // exact = an extra frame at the very moment of a hit (see show.js)
   const now = performance.now(), dt = Math.min(.2, (now - lastTick) / 1000); lastTick = now;
-  if (A.active) analyze(now);
+  if (exact === true) { S.beat = S.drop = false; } else if (A.active) analyze(now);
   flushHeld(now);
   const pad = typeof PAD !== "undefined" && PAD.frame(now, dt);
   if (!driver) { if (pad) { const c = pad(lastBase || state.manual, 0); T().forEach((l, i) => rawOut(l, pad(lastBase || state.manual, i))); liveColor = c; liveDirty = true; return; }
@@ -793,6 +793,7 @@ function applySongMap(now) {
   else S.build = 0;
   S.drop = false;
   for (const d of m.drops) if (tt >= d && !SONG.dropDone.has(d) && tt - d < .5) { SONG.dropDone.add(d); S.drop = true; S.lastDrop = now; }
+  if (style === "director" && typeof dirArm === "function") dirArm();
   const nd = m.drops.find(d => d > tt); S.toDrop = nd ? nd - tt : 0;
   // feel of the song + where we are in it -> mood (drives the "auto" colors)
   const fm = FEEL_MOOD[m.feel] || FEEL_MOOD.Groovy; S.mood = S.peak ? fm[0] : kind === "Breakdown" ? fm[2] : fm[1];
@@ -820,7 +821,10 @@ function syncCheck(m) {
   const lo = mapBeatIndex(m, t0 - .4), hi = mapBeatIndex(m, t1 + .4);
   if (hi - lo < 8) return;
   const mean = b.reduce((s, x) => s + x[1], 0) / b.length;
+  const hits = m.kicks && [...m.kicks.t.map((t, i) => [t / 1000, m.kicks.s.charCodeAt(i) > 57 ? 1 : .4]), ...m.snares.t.map(t => [t / 1000, .5])].map(([t, k]) => [t + (m.learn.appliedMs || 0) / 1000, k]).filter(([t]) => t > t0 - .4 && t < t1 + .4);
+  if (hits && hits.length < 8) return;
   const score = lag => { let sc = 0;
+    if (hits) { for (const [t, v] of b) { let p = 0; for (const [h, k] of hits) { const d = (t - h - lag) / .03; if (d > -3 && d < 3) p += k * Math.exp(-d * d); } sc += (v - mean) * p; } return sc; }
     for (const [t, v] of b) { let p = 0; for (let i = Math.max(0, mapBeatIndex(m, t - lag - .08) - 1); i < hi && m.beats[i] + lag <= t + .08; i++) { const d = (t - m.beats[i] - lag) / .03; if (d > -3 && d < 3) p += ((m.kick[i] || 0) + .5 * (m.snare[i] || 0)) * Math.exp(-d * d); } sc += (v - mean) * p; }
     return sc; };
   // search only near where the beats should be (never far enough to slip half a beat)
@@ -837,7 +841,8 @@ function syncCheck(m) {
   const srt = [...L.lags].sort((x, y) => x - y), med = srt[srt.length >> 1], spread = srt[Math.floor(srt.length * .75)] - srt[Math.floor(srt.length * .25)];
   if (spread > (L.lags.length < 5 ? 20 : 45)) { // early on, only trust readings that agree closely
     SYNC.status = "on the beat map ✓ · busy song, still fine-tuning"; return; }
-  if (!L.counted) { L.counted = true; const list = load("listenLags", []); list.push(med); save("listenLags", list.slice(-15)); } // this song's reading joins the reference
+  if (!L.counted) { L.counted = true; const list = load("listenLags", []); list.push(med); save("listenLags", list.slice(-15)); }
+  if (load("listenLags", []).length < 3) { SYNC.status = "in sync ✓"; return; } // still getting to know this device: the map itself is exact // this song's reading joins the reference
   const want = clamp(med - base, -100, 100), have = L.appliedMs || 0, step = clamp((want - have) * .6, -40, 40); // negative = script late -> move beats earlier
   if (Math.abs(want - have) >= 15) { // this song's script is early/late: shift it now, a bit at a time
     m.beats = m.beats.map(t => t + step / 1000); m.drops = m.drops.map(t => t + step / 1000);
@@ -1004,14 +1009,16 @@ function varietyChange() {
 }
 function showRule() { $("ruleNow").textContent = RULES[$("reactTo").value] + " · " + BETWEEN[$("between").value].toLowerCase(); }
 function syncFrame(t, dt) {
-  const scriptedOn = style === "scripted" && S.map && S.map.cues; // the script plays as written: beat rules don't apply
+  const scriptedOn = (style === "scripted" || style === "director") && S.map && S.map.cues; // the script plays as written: beat rules don't apply
   const now = performance.now(), beat = scriptedOn ? S.beat : beatGate(now);
   const m = MOODS[S.mood], pal = curPal(), smooth = $("smooth").value / 100, maxB = $("maxB").value / 100, floor = $("floor").value / 100, nb = S.n.bass;
   let col, level;
   const nextColor = force => { R.beatN++; if (force || R.beatN % m.every === 0) { R.idx = (R.idx + 1 + (Math.random() < .3 ? 1 : 0)) % pal.length; R.target = pal[R.idx]; } };
   const decay = d => Math.min(.97, d + smooth * .08);
   const ext = typeof EXT !== "undefined" && EXT[style];
-  if (ext) [col, level] = ext.fn({ t, dt, now, beat, pal, floor, smooth, nb }); else switch (style) {
+  const got = ext ? ext.fn({ t, dt, now, beat, pal, floor, smooth, nb }) : null;
+  if (ext && !got) { const keep = style; style = "smart"; const back = syncFrame(t, dt); style = keep; return back; } // no song map yet (or a microphone): react live
+  if (ext) [col, level] = got; else switch (style) {
     case "scripted": { // the song's pre-made show: same every time, from the map (falls back to Smart without one)
       const r = scriptedFrame(t, now, beat, pal, floor); if (!r) { style = "smart"; const back = syncFrame(t, dt); style = "scripted"; return back; }
       [col, level] = r; break;
@@ -1106,10 +1113,10 @@ function syncFrame(t, dt) {
   if (bt === "black") level = Math.min(level, Math.max(R.gEnv, R.flash > .3 ? R.flash : 0)); // fully dark until the next allowed hit
   else if (bt === "fade") level = Math.min(level, .12 + .88 * Math.max(R.gEnv, R.flash));    // dims down between hits
   if (R.black && !scriptedOn) level = 0;
-  if (A.src === "music") level *= clamp((S.eShort - .01) * 40); // silence = lights off (song endings, pauses)
+  if (A.src === "music" && !(ext && ext.map)) level *= clamp((S.eShort - .01) * 40); // silence = lights off (song endings, pauses)
   if (!A.active || (A.src === "music" && audio.paused)) level = floor * .6;
   // "Show energy": below the middle calms the swings, above it exaggerates them
-  const en = $("energy").value / 50; R.lp = lerp(R.lp ?? level, level, .06); if (level > .001) level = en <= 1 ? lerp(R.lp, level, .2 + .8 * en) : R.lp + (level - R.lp) * en;
+  const en = ext && ext.map ? 1 : $("energy").value / 50; R.lp = lerp(R.lp ?? level, level, .06); if (level > .001) level = en <= 1 ? lerp(R.lp, level, .2 + .8 * en) : R.lp + (level - R.lp) * en;
   R.outK = clamp(level) * maxB; R.flashMix = R.flash > .02 ? R.flash : 0;
   motionTick(now);
   return scale(col, R.outK);
@@ -1177,11 +1184,11 @@ function motionTick(now) {
   const ls = motionLights();
   if (!driver) return;
   if (!ls.length) { if (driver.skip) driver.skip = null; M.mode = null; return; }
-  const striking = R.sm && R.sm.strike, flashing = R.flash > .4, preDrop = S.map && S.toDrop > 0 && S.toDrop < 60 / S.bpm * .9;
+  const striking = style === "director" ? typeof dirWallPaints !== "undefined" && dirWallPaints() : R.sm && R.sm.strike, flashing = R.flash > .4, preDrop = S.map && S.toDrop > 0 && S.toDrop < 60 / S.bpm * .9;
   // lightning / drop flashes / the dark moment before a drop: the app paints the wall light, then hands it back
   driver.skip = striking || flashing || preDrop ? null : new Set(ls.map(l => l.id));
   if (striking || flashing || preDrop) { M.struck = true; return; }
-  if (S.map && S.map.cues) { cueTick(ls); wallBeats(ls, now); return; } // this song has its own choreography
+  if (S.map && S.map.cues) { cueTick(ls); if (style === "director" && S.map.kicks) dirWall(ls, now); else wallBeats(ls, now); return; } // this song has its own choreography
   const sec = S.section in MOTION ? S.section : "Groove", feel = S.map ? S.map.feel : null;
   const speed = Math.round(clamp(35 + ((S.bpm || 110) - 80) * .6 + (sec === "Drop!" ? 15 : sec === "Breakdown" ? -20 : 0) + (feel === "Chill" ? -10 : feel === "Hype" ? 8 : 0), 12, 98));
   if (S.beat) M.sinceBeat++;

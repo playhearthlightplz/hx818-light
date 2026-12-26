@@ -38,6 +38,67 @@ function bandRms(x, N, type, freq, sr, keep) {
     out[f] = Math.sqrt(s / HOP); if (z1 < 1e-20 && z1 > -1e-20) z1 = 0; if (z2 < 1e-20 && z2 > -1e-20) z2 = 0; }
   return out;
 }
+// ── The director's notes: everything that happens BETWEEN the beats ──
+function fft(re, im) { // in place, power of two
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) { let b = n >> 1; for (; j & b; b >>= 1) j ^= b; j ^= b; if (i < j) { let t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; } }
+  for (let L = 2; L <= n; L <<= 1) { const a = -2 * Math.PI / L, h = L >> 1; for (let k = 0; k < h; k++) { const c = Math.cos(a * k), d = Math.sin(a * k); for (let i = k; i < n; i += L) { const j = i + h, x = re[j] * c - im[j] * d, y = re[j] * d + im[j] * c; re[j] = re[i] - x; im[j] = im[i] - y; re[i] += x; im[i] += y; } } }
+}
+const pct = (arr, p) => { const a = Float32Array.from(arr).sort(); return a[Math.min(a.length - 1, Math.floor(a.length * p))] || 1e-6; };
+// real drum hits and synth notes, wherever they fall
+function findHits(o, fps, minGap, sens, floor) {
+  const N = o.length, w = Math.round(fps * .5), out = [], top = pct(o.filter(v => v > .02), .97); let sum = 0;
+  const pre = new Float64Array(N + 1); for (let f = 0; f < N; f++) pre[f + 1] = pre[f] + o[f];
+  for (let f = 2; f < N - 2; f++) {
+    const v = o[f]; if (v < o[f - 1] || v < o[f + 1] || v < o[f - 2] || v < o[f + 2]) continue;
+    const a = Math.max(0, f - w), b = Math.min(N, f + w), mean = (pre[b] - pre[a]) / (b - a);
+    if (v < mean * sens || v < top * floor) continue;
+    const s = clamp(v / top), last = out[out.length - 1];
+    if (last && (f - last[0]) / fps < minGap) { if (s > last[1]) { last[0] = f; last[1] = s; } } else out.push([f, s]);
+  }
+  return out;
+}
+const LV = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_"; // 64 brightness steps, one letter each
+function curve(e, fps, rate) { // loudness over time, 0..1 of this song's own range
+  const n = Math.floor(e.length / fps * rate), hi = pct(e, .97); let s = "";
+  for (let i = 0; i < n; i++) { const a = Math.floor(i * fps / rate), b = Math.max(a + 1, Math.floor((i + 1) * fps / rate)); let m = 0; for (let f = a; f < b && f < e.length; f++) m += e[f]; s += LV[Math.round(clamp(Math.pow(m / (b - a) / hi, .8)) * 63)]; }
+  return s;
+}
+function directorNotes(mono, sr, fps, eF, eL, eM, eH, eZ, beats, bpm) {
+  // a hit = the next moment is much louder than the last one (averaged over w steps, so the wobble of a deep bass wave is not a hit)
+  const N = eF.length, rise = (e, w) => { const o = new Float32Array(N), hi = pct(e, .97), g = x => Math.log(1 + 12 * x / hi); for (let f = w; f < N - w; f++) { let a = 0, b = 0; for (let k = 0; k < w; k++) { a += e[f + k]; b += e[f - 1 - k]; } o[f] = Math.max(0, g(a / w) - g(b / w)); } return o; };
+  const oL = rise(eL, 3), oM = rise(eM, 2), oH = rise(eH, 2), oZ = rise(eZ, 2), near = (o, f) => Math.max(o[f - 1] || 0, o[f], o[f + 1] || 0);
+  const clap = new Float32Array(N); for (let f = 0; f < N; f++) clap[f] = Math.sqrt(oM[f] * near(oH, f)); // a snare or clap is loud in the middle AND the top at once
+  
+  // a real kick is also LOUD down low; a soft bass note is not
+  const weigh = (list, e, min) => { const hi = pct(e, .97); return list.map(([f, s]) => [f, s * clamp(Math.max(e[f], e[f + 1] || 0, e[f + 2] || 0) / hi * 1.15)]).filter(x => x[1] >= min); };
+  const close = (list, f, ms) => { let lo = 0, hi = list.length; while (lo < hi) { const m = lo + hi >> 1; if (list[m][0] < f) lo = m + 1; else hi = m; } return [list[lo - 1], list[lo]].some(x => x && Math.abs(x[0] - f) / fps * 1000 < ms); };
+  const K = weigh(findHits(oL, fps, .1, 2, .4), eL, .4), Sn = weigh(findHits(clap, fps, .09, 2.2, .42), eM, .3);
+  const H = findHits(oH, fps, .07, 1.7, .22).filter(([f]) => !close(Sn, f, 40)), Zp = findHits(oZ, fps, .09, 2, .3).filter(([f]) => !close(Sn, f, 45) && !close(K, f, 45));
+  // hits that belong to a beat use the fine-tuned beat time
+  let bi = 0; const time = list => { bi = 0; return list.map(([f]) => { const t = f / fps; while (bi < beats.length - 1 && beats[bi + 1] <= t) bi++; for (const j of [bi, bi + 1]) if (beats[j] != null && Math.abs(beats[j] - t) < .03) return Math.round(beats[j] * 1000); return Math.round(t * 1000); }); };
+  const pack = list => ({ t: time(list), s: list.map(x => LV[Math.round(x[1] * 63)]).join("") });
+  // sudden silences: the music was going, then it just stops
+  const stops = [], loud = pct(eF, .9); let avg = 0;
+  for (let f = 0, from = -1, was = 0; f < N; f++) {
+    if (from < 0) { if (avg > loud * .3 && eF[f] < avg * .1) { from = f; was = avg; } avg += (eF[f] - avg) * (eF[f] > avg ? .08 : .015); }
+    else if (eF[f] > was * .22) { const d = (f - from) / fps; if (d > .14 && d < 4) stops.push([Math.round(from / fps * 1000), Math.round(f / fps * 1000)]); from = -1; avg = eF[f]; }
+    else if ((f - from) / fps >= 4) { from = -1; avg = eF[f]; }
+  }
+  // drum rolls: five or more fast, even hits in a row
+  const beat = 60 / bpm, all = [...K, ...Sn].sort((a, b) => a[0] - b[0]).filter((x, i, a) => !i || (x[0] - a[i - 1][0]) / fps > .045), rolls = [];
+  for (let i = 0; i < all.length;) { let j = i; while (j + 1 < all.length && (all[j + 1][0] - all[j][0]) / fps < Math.min(.2, beat * .36)) j++; if (j - i >= 4) rolls.push([Math.round(all[i][0] / fps * 1000), Math.round(all[j][0] / fps * 1000)]); i = j + 1; }
+  // chords: which notes ring on each beat, so the same chord always gets the same color
+  const D = 4, M = 4096, n4 = Math.floor(mono.length / D), lo = new Float32Array(n4); for (let i = 0; i < n4; i++) lo[i] = (mono[i * 4] + mono[i * 4 + 1] + mono[i * 4 + 2] + mono[i * 4 + 3]) / 4;
+  const sr4 = sr / D, win = new Float32Array(M), pcOf = new Int8Array(M / 2).fill(-1); for (let i = 0; i < M; i++) win[i] = .5 - .5 * Math.cos(2 * Math.PI * i / M);
+  for (let i = 1; i < M / 2; i++) { const hz = i * sr4 / M; if (hz > 110 && hz < 1700) pcOf[i] = ((Math.round(12 * Math.log2(hz / 440)) + 9) % 12 + 12) % 12; } // 0 = C
+  const re = new Float64Array(M), im = new Float64Array(M), chroma = beats.map(t => {
+    const at = Math.round((t + beat / 2) * sr4) - M / 2, c = new Float64Array(12); for (let i = 0; i < M; i++) { re[i] = (lo[at + i] || 0) * win[i]; im[i] = 0; } fft(re, im);
+    for (let i = 1; i < M / 2; i++) if (pcOf[i] >= 0) c[pcOf[i]] += Math.sqrt(Math.hypot(re[i], im[i])); const m = Math.min(...c); let x = 0; for (let i = 0; i < 12; i++) x += c[i] -= m; if (x > 0) for (let i = 0; i < 12; i++) c[i] /= x; return c; });
+  const raw = chroma.map((_, i) => { const c = new Float64Array(12); for (let k = -1; k <= 1; k++) { const o = chroma[i + k]; if (o) for (let p = 0; p < 12; p++) c[p] += o[p] * (k ? .6 : 1); } let best = -1, b = 0; for (let q = 0; q < 24; q++) { const root = q % 12, v = c[root] * 1.15 + c[(root + (q > 11 ? 3 : 4)) % 12] + c[(root + 7) % 12]; if (v > best) { best = v; b = q; } } return b; });
+  for (let i = 1; i < raw.length; i++) if (raw[i] !== raw[i - 1] && raw[i + 1] !== raw[i]) raw[i] = raw[i - 1]; // ignore one-beat blips
+  return { kicks: pack(K), snares: pack(Sn), hats: pack(H), notes: pack(Zp), stops, rolls, chords: raw.map(v => LV[v]).join(""), loudC: curve(eF, fps, 20), bassC: curve(eL, fps, 20), leadC: curve(eM, fps, 20) };
+}
 function mapAudio(mono, sr, depth = 4) {
   if (sr !== 44100) { // everything is measured at 44.1 kHz, so the steps are the same size for every song
     const k = sr / 44100, n = Math.floor((mono.length - 1) / k), o = new Float32Array(Math.max(0, n));
@@ -213,6 +274,7 @@ function mapAudio(mono, sr, depth = 4) {
     for (let i = 0; i < beats.length; i++) beats[i] += smoothed[i];
     deep.refinedMs = Math.round(smoothed.reduce((x, v) => x + Math.abs(v), 0) / smoothed.length * 1000);
   }
+  Object.assign(deep, directorNotes(mono, sr, fps, eF, eL, eM, eH, eZ, beats, bpm));
   const barTex = bars.map(b => ({ laser: +b.laser.toFixed(2), arp: +b.arp.toFixed(2), en: +b.en.toFixed(2), rise: +b.rise.toFixed(2) }));
   return { laser, arp, barTex, bpm, beats, strength, down, sections, drops, feel, dur: len / sr, bars: bars.length, depth, ...deep, stats: { bass: +bass.toFixed(2), bright: +bright.toFixed(2), density: +density.toFixed(2) } };
 }

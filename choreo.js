@@ -55,14 +55,14 @@ function choreograph(m) {
           c = last ? { mode: P.flush + " close", pattern: "beatflip", strip: "rise" } : { mode: P.cross + " close", pattern: "cross", strip: "rise" };
           c.speed = Math.round(clamp(base - 10 + prog * 50, 20, 99)); break;
         case "Drop!": case "Peak":
-          c = laser ? { mode: P.travel[k >> 2 & 1], pattern: "flip1", strip: "zap" } : arp ? { mode: P.tail, pattern: "flip2", strip: "punch" } : { mode: P.race, pattern: "flip2", strip: "punch" };
+          c = laser ? { mode: P.travel[k >> 2 & 1], pattern: "flip1", strip: "zap" } : arp ? { mode: P.tail, pattern: "flip2", strip: "punch" } : { mode: [P.race, P.travel[0], P.flush, P.tail, P.race, P.travel[1]][(k >> 2) % 6], pattern: "flip2", strip: "punch" };
           c.speed = Math.round(clamp(base + 15, 30, 99)); break;
         case "Breakdown": case "Intro": case "Outro":
           c = laser ? { mode: P.travel[0], pattern: "flip4", strip: "calm" } : { mode: k % 8 < 4 ? P.water : P.wave, pattern: "hold", strip: "calm" };
           c.speed = Math.round(clamp(base - 25, 10, 70)); break;
         default: // Groove
-          if (m.feel === "Chill") { c = { mode: k % 16 < 8 ? P.water : P.wave, pattern: "flip4", strip: "calm" }; c.speed = Math.round(clamp(base - 15, 10, 60)); break; }
-          c = laser ? { mode: P.travel[k >> 2 & 1], pattern: "flip2", strip: "zap" } : arp ? { mode: P.tail, pattern: "flip2", strip: "punch" } : { mode: k % 8 < 4 ? P.wave : P.race, pattern: "flip4", strip: "punch" };
+          if (m.calm) { c = { mode: k % 16 < 8 ? P.water : P.wave, pattern: "flip4", strip: "calm" }; c.speed = Math.round(clamp(base - 15, 10, 60)); break; }
+          c = laser ? { mode: P.travel[k >> 2 & 1], pattern: "flip2", strip: "zap" } : arp ? { mode: P.tail, pattern: "flip2", strip: "punch" } : { mode: [P.wave, P.race, P.travel[0], P.tail][(k >> 2) % 4], pattern: "flip4", strip: "punch" };
           c.speed = base;
       }
       if (fills.has(b)) { c = { ...c, pattern: "beatflip", strip: "punch" }; }
